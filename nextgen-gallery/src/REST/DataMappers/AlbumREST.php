@@ -8,6 +8,7 @@
 namespace Imagely\NGG\REST\DataMappers;
 
 use WP_REST_Request;
+use Imagely\NGG\REST\RouteId;
 use WP_REST_Response;
 use WP_Error;
 use Imagely\NGG\DataMappers\Album as AlbumMapper;
@@ -435,11 +436,16 @@ class AlbumREST {
 			return true;
 		}
 
-		$url_params = $request->get_url_params();
-		$album_id   = isset( $url_params['id'] ) ? (int) $url_params['id'] : 0;
-		if ( $album_id <= 0 ) {
+		if ( ! RouteId::in_url( $request ) ) {
 			// POST /albums (create) — no per-album id, base cap is sufficient.
 			return true;
+		}
+
+		// PUT / DELETE /albums/{id}: the id from the URL path only, and none at all when the
+		// query or body names another. An id of 0 (/albums/0) is not the create route.
+		$album_id = RouteId::authorized_target( $request );
+		if ( $album_id <= 0 ) {
+			return false;
 		}
 
 		return self::current_user_can_manage_album( $album_id );
@@ -809,7 +815,7 @@ class AlbumREST {
 	 * @return \WP_REST_Response|\WP_Error
 	 */
 	public static function update_album( WP_REST_Request $request ) {
-		$id     = $request->get_param( 'id' );
+		$id     = RouteId::from_url( $request );
 		$mapper = AlbumMapper::get_instance();
 		$album  = $mapper->find( $id );
 
@@ -874,7 +880,10 @@ class AlbumREST {
 		}
 
 		try {
-			// Ensure defaults are set before saving (including slug generation if missing)
+			// Normalizes the sortorder the request just assigned (and backfills a missing slug). It runs
+			// after the assignments above, so anything it rewrites overwrites what the caller typed --
+			// keep it free of value substitution. Translating here is what discarded album renames in
+			// GH issue #1257; I18N::should_translate_entity_text() now keeps it out of REST.
 			$mapper->set_defaults( $album );
 
 			$mapper->save( $album );
@@ -902,7 +911,7 @@ class AlbumREST {
 	 * @return \WP_REST_Response|\WP_Error
 	 */
 	public static function delete_album( WP_REST_Request $request ) {
-		$id     = $request->get_param( 'id' );
+		$id     = RouteId::from_url( $request );
 		$mapper = AlbumMapper::get_instance();
 		$album  = $mapper->find( $id );
 

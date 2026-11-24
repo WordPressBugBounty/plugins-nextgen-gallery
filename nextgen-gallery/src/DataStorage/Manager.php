@@ -3487,8 +3487,9 @@ class Manager {
 							$params['height'] = $settings->imgHeight;
 						}
 					}
-				} elseif ( isset( $image->meta_data ) && isset( $image->meta_data[ $size ] ) ) {
-					// Only re-use old sizes as last resort.
+				} elseif ( isset( $image->meta_data ) && isset( $image->meta_data[ $size ] ) && is_array( $image->meta_data[ $size ] ) ) {
+					// Only re-use old sizes as last resort. is_array(): corrupt stored meta (the
+					// literal string "Array") would make the offset reads below fatal on PHP 8.
 					$dimensions = $image->meta_data[ $size ];
 
 					if ( ! isset( $params['width'] ) ) {
@@ -5567,7 +5568,15 @@ class Manager {
 	 */
 	public function is_animated_webp( $filename ) {
 		$retval = false;
-		$handle = fopen( $filename, 'rb' ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen
+		// A missing or unreadable file (e.g. replaced mid-upload by a WebP conversion plugin) is not
+		// an animated WebP; fopen() would only warn here, and fseek()/fread() on false fatal on PHP 8.
+		if ( ! is_string( $filename ) || '' === $filename || ! @is_readable( $filename ) ) { // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+			return false;
+		}
+		$handle = @fopen( $filename, 'rb' ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen, WordPress.PHP.NoSilencedErrors.Discouraged
+		if ( ! $handle ) {
+			return false;
+		}
 		fseek( $handle, 12 );
 		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fread
 		if ( fread( $handle, 4 ) === 'VP8X' ) {
@@ -5810,7 +5819,9 @@ class Manager {
 				if ( null === $post_save_failure && ! $this->generate_thumbnail( $image ) ) {
 					error_log( 'NextGEN Gallery: could not generate a thumbnail for image #' . $image_id ); // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
 				}
-			} catch ( \Exception $e ) {
+			} catch ( \Throwable $e ) {
+				// \Throwable: a PHP Error (TypeError, ValueError) here must roll back the row this
+				// call created, as an exception does, instead of escaping and leaving it behind.
 				// Resolved through Sanitization::exception_message() rather than getMessage():
 				// E_EntityNotFoundException is an empty class thrown bare, so its message is ''
 				// and the exception below would read "Could not finish importing x:" with no

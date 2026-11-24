@@ -140,6 +140,15 @@ class Gallery extends TableDriver {
 			$retval  = $this->select()->where( [ 'slug = %s', $escaped ] )->limit( 1 )->run_query();
 		}
 
+		// Slugs can be stored as raw UTF-8 (imports, legacy data, a sanitize_title filter),
+		// which sanitize_title() percent-encodes, so the query above can never match them.
+		if ( empty( $retval ) ) {
+			$decoded = rawurldecode( $slug );
+			if ( $decoded !== $sanitized_slug ) {
+				$retval = $this->select()->where( [ 'slug = %s', $decoded ] )->limit( 1 )->run_query();
+			}
+		}
+
 		return reset( $retval );
 	}
 
@@ -361,6 +370,16 @@ class Gallery extends TableDriver {
 				wp_mkdir_p( $path );
 				do_action( 'ngg_created_new_gallery', $entity->{$entity->id_field} );
 			}
+
+			/**
+			 * Fires after every successful gallery save, new or existing; mirrors ngg_album_updated.
+			 * ngg_created_new_gallery only fires when the gallery directory is first made, so a
+			 * rename never reached it and WPML kept the title from creation time (#1243).
+			 *
+			 * @param \Imagely\NGG\DataTypes\Gallery $entity The saved gallery.
+			 */
+			do_action( 'ngg_gallery_updated', $entity );
+
 			Transient::flush( 'displayed_gallery_rendering' );
 			Transient::flush( 'rest_galleries' );
 			PrivateGalleries::rebuild();
@@ -454,7 +473,7 @@ class Gallery extends TableDriver {
 		$this->set_default_value( $entity, 'pageid', 0 );
 		$this->set_default_value( $entity, 'previewpic', 0 );
 
-		if ( ! is_admin() && ! empty( $entity->{$entity->id_field} ) ) {
+		if ( I18N::should_translate_entity_text() && ! empty( $entity->{$entity->id_field} ) ) {
 			if ( ! empty( $entity->title ) ) {
 				$entity->title = I18N::translate( $entity->title, 'gallery_' . $entity->{$entity->id_field} . '_name' );
 			}

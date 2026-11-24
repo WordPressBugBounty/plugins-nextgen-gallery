@@ -4,12 +4,23 @@ namespace Imagely\NGG\Display;
 
 use Imagely\NGG\DataMappers\DisplayedGallery as DisplayedGalleryMapper;
 use Imagely\NGG\DataMappers\Gallery as GalleryMapper;
+use Imagely\NGG\Util\Security;
 use Imagely\NGG\Util\URL;
 
 /**
  * Internationalization helper class.
  */
 class I18N {
+
+	/**
+	 * Option holding the gallery-strings backfill cursor: the last gallery ID registered, or 'done'.
+	 */
+	const GALLERY_STRINGS_BACKFILL_OPTION = 'ngg_wpml_gallery_strings_backfill';
+
+	/**
+	 * Galleries registered per admin request by the backfill.
+	 */
+	const GALLERY_STRINGS_BACKFILL_BATCH = 100;
 
 	/**
 	 * Singleton instance.
@@ -60,6 +71,10 @@ class I18N {
 		\add_action( 'ngg_image_updated', [ $this, 'register_image_strings' ] );
 		\add_action( 'ngg_album_updated', [ $this, 'register_album_strings' ] );
 		\add_action( 'ngg_created_new_gallery', [ $this, 'register_gallery_strings' ] );
+		\add_action( 'ngg_gallery_updated', [ $this, 'register_gallery_strings' ] );
+
+		// Galleries renamed before ngg_gallery_updated existed, or saved while String Translation was inactive.
+		\add_action( 'admin_init', [ $this, 'backfill_gallery_strings' ] );
 
 		// do not let WPML translate posts we use as a document store.
 		\add_filter( 'get_translatable_documents', [ $this, 'wpml_translatable_documents' ] );
@@ -116,19 +131,92 @@ class I18N {
 	/**
 	 * Registers gallery strings with WPML
 	 *
-	 * @param int|object $gallery_id Gallery object or ID
+	 * The stored row is read directly rather than through GalleryMapper::find(): outside is_admin()
+	 * (REST, Lightroom) find() runs set_defaults(), which returns the current language's translation,
+	 * and registering that would make the translation the WPML original. The front end passes the
+	 * stored title to I18N::translate(), so the stored value is the one WPML must hold.
+	 *
+	 * @param int|object $gallery Gallery object or ID.
 	 */
-	public function register_gallery_strings( $gallery_id ) {
-		if ( \function_exists( 'icl_register_string' ) ) {
-			$gallery = GalleryMapper::get_instance()->find( $gallery_id );
-			if ( $gallery ) {
-				if ( isset( $gallery->title ) && ! empty( $gallery->title ) ) {
-					\icl_register_string( 'plugin_ngg', 'gallery_' . $gallery->{$gallery->id_field} . '_name', $gallery->title, true );
-				}
-				if ( isset( $gallery->galdesc ) && ! empty( $gallery->galdesc ) ) {
-					\icl_register_string( 'plugin_ngg', 'gallery_' . $gallery->{$gallery->id_field} . '_description', $gallery->galdesc, true );
-				}
-			}
+	public function register_gallery_strings( $gallery ) {
+		if ( ! \function_exists( 'icl_register_string' ) ) {
+			return;
+		}
+
+		if ( \is_object( $gallery ) ) {
+			$gallery = $gallery->{$gallery->id_field ?? 'gid'} ?? 0;
+		}
+
+		$gallery_id = (int) $gallery;
+		if ( $gallery_id <= 0 ) {
+			return;
+		}
+
+		global $wpdb;
+		$table = GalleryMapper::get_instance()->get_table_name();
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Table name from the mapper; read must bypass the translating mapper and its cache.
+		$row = $wpdb->get_row( $wpdb->prepare( "SELECT gid, title, galdesc FROM {$table} WHERE gid = %d", $gallery_id ) );
+
+		if ( $row ) {
+			$this->register_gallery_row_strings( $row );
+		}
+	}
+
+	/**
+	 * Registers the strings of every existing gallery with WPML once, a batch per admin request.
+	 *
+	 * Until #1243 a gallery's strings were registered only when it was created, so galleries renamed
+	 * since then, and galleries saved while String Translation was inactive, hold a stale or missing
+	 * WPML original and never show their translation. Re-registering an unchanged string is a no-op
+	 * in WPML; a changed one is updated and its translations are flagged as needing an update.
+	 *
+	 * admin_init also fires for admin-ajax.php (heartbeat included) and admin-post.php before they
+	 * authenticate, so the work is left to a gallery manager's ordinary admin page load.
+	 */
+	public function backfill_gallery_strings() {
+		if ( ! \function_exists( 'icl_register_string' )
+			|| \wp_doing_ajax()
+			|| ! Security::is_allowed( 'nextgen_edit_gallery' ) ) {
+			return;
+		}
+
+		$cursor = \get_option( self::GALLERY_STRINGS_BACKFILL_OPTION, 0 );
+		if ( 'done' === $cursor ) {
+			return;
+		}
+
+		global $wpdb;
+		$table = GalleryMapper::get_instance()->get_table_name();
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Table name from the mapper; raw stored values are required, see register_gallery_strings().
+		$rows = $wpdb->get_results( $wpdb->prepare( "SELECT gid, title, galdesc FROM {$table} WHERE gid > %d ORDER BY gid ASC LIMIT %d", (int) $cursor, self::GALLERY_STRINGS_BACKFILL_BATCH ) );
+
+		// wpdb::get_results() returns an empty array on a failed query too, which would read as the
+		// last batch and end the backfill for good; leave the cursor for the next admin request.
+		if ( '' !== $wpdb->last_error || ! \is_array( $rows ) ) {
+			return;
+		}
+
+		foreach ( $rows as $row ) {
+			$this->register_gallery_row_strings( $row );
+		}
+
+		$next = \count( $rows ) < self::GALLERY_STRINGS_BACKFILL_BATCH ? 'done' : (int) \end( $rows )->gid;
+		\update_option( self::GALLERY_STRINGS_BACKFILL_OPTION, $next );
+	}
+
+	/**
+	 * Registers a gallery row's title and description with WPML.
+	 *
+	 * @param object $row Row holding gid, title and galdesc as stored.
+	 */
+	protected function register_gallery_row_strings( $row ) {
+		if ( ! empty( $row->title ) ) {
+			\icl_register_string( 'plugin_ngg', 'gallery_' . $row->gid . '_name', $row->title, true );
+		}
+		if ( ! empty( $row->galdesc ) ) {
+			\icl_register_string( 'plugin_ngg', 'gallery_' . $row->gid . '_description', $row->galdesc, true );
 		}
 	}
 
@@ -278,6 +366,103 @@ class I18N {
 				}
 			}
 		}
+	}
+
+	/**
+	 * REST namespace that serves the admin app.
+	 *
+	 * Every route registered under it, in both NextGEN Gallery and NextGEN Pro, is gated on a
+	 * NextGEN capability. The public front-end routes Pro registers live under `nggpro/v1`.
+	 *
+	 * @var string
+	 */
+	const ADMIN_APP_REST_NAMESPACE = 'imagely/v1';
+
+	/**
+	 * Nesting depth of explicit entity-authoring scopes.
+	 *
+	 * @var int
+	 */
+	private static $authoring_depth = 0;
+
+	/**
+	 * Whether stored entity text should be swapped for its translation while an entity is loaded.
+	 *
+	 * Translating gallery, album and image text is a display concern. Code that reads the stored,
+	 * default-language text in order to edit it and save it back must see the stored text, or the
+	 * translation is written over the original on the way out (GH issue #1257).
+	 *
+	 * @return bool
+	 */
+	public static function should_translate_entity_text() {
+		return ! \is_admin() && ! self::is_entity_authoring_request();
+	}
+
+	/**
+	 * Whether the current request edits stored entity text rather than displaying it.
+	 *
+	 * `is_admin()`, tested by the caller, already covers the admin screens and admin-ajax. The
+	 * three authoring surfaces it does not cover are the admin app (REST), the XML-RPC publishing
+	 * API, and the Lightroom client, which announces itself with suspend_entity_translation()
+	 * because it is dispatched over the same front-end AJAX entry point as display requests.
+	 *
+	 * @return bool
+	 */
+	public static function is_entity_authoring_request() {
+		if ( self::$authoring_depth > 0 ) {
+			return true;
+		}
+
+		if ( \defined( 'XMLRPC_REQUEST' ) && XMLRPC_REQUEST ) {
+			return true;
+		}
+
+		return self::is_admin_app_request();
+	}
+
+	/**
+	 * Declares that the code about to run loads entities in order to edit and save them.
+	 *
+	 * Reentrant: each call must be paired with resume_entity_translation().
+	 */
+	public static function suspend_entity_translation() {
+		++self::$authoring_depth;
+	}
+
+	/**
+	 * Ends one entity-authoring scope opened by suspend_entity_translation().
+	 */
+	public static function resume_entity_translation() {
+		if ( self::$authoring_depth > 0 ) {
+			--self::$authoring_depth;
+		}
+	}
+
+	/**
+	 * Whether the current request is served by one of the admin app's own REST routes.
+	 *
+	 * WordPress records the dispatched route in the `rest_route` query var for every REST request,
+	 * pretty permalinks and plain `?rest_route=` alike, and does so before it defines REST_REQUEST.
+	 * It matches routes case-insensitively and does not normalize the dispatched path, so the
+	 * comparison lowercases it first -- the same hardening NextGEN Pro applies to this namespace in
+	 * `src/Commerce/Manager.php`.
+	 *
+	 * @return bool
+	 */
+	public static function is_admin_app_request() {
+		if ( ! isset( $GLOBALS['wp']->query_vars['rest_route'] ) ) {
+			return false;
+		}
+
+		$route = $GLOBALS['wp']->query_vars['rest_route'];
+
+		if ( ! \is_string( $route ) || '' === $route ) {
+			return false;
+		}
+
+		$route = \strtolower( \ltrim( \trim( $route ), '/' ) );
+
+		return 0 === \strpos( $route, self::ADMIN_APP_REST_NAMESPACE . '/' );
 	}
 
 	/**

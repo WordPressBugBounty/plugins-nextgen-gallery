@@ -97,7 +97,20 @@ class Album extends TableDriver {
 	 * @return null|\Imagely\NGG\DataTypes\Album The album entity or null if not found.
 	 */
 	public function get_by_slug( $slug ) {
-		$results = $this->select()->where( [ 'slug = %s', sanitize_title( $slug ) ] )->limit( 1 )->run_query();
+		$sanitized_slug = sanitize_title( $slug );
+
+		$results = $this->select()->where( [ 'slug = %s', $sanitized_slug ] )->limit( 1 )->run_query();
+
+		// Slugs can be stored as raw UTF-8 (imports, legacy data, or a slug supplied to
+		// save_entity(), which only sanitizes an empty one); sanitize_title() percent-encodes
+		// those, so the query above can never match them.
+		if ( empty( $results ) ) {
+			$decoded = rawurldecode( $slug );
+			if ( $decoded !== $sanitized_slug ) {
+				$results = $this->select()->where( [ 'slug = %s', $decoded ] )->limit( 1 )->run_query();
+			}
+		}
+
 		return array_pop( $results );
 	}
 
@@ -228,7 +241,7 @@ class Album extends TableDriver {
 			$entity->slug = \nggdb::get_unique_slug( sanitize_title( $entity->name ), 'album' );
 		}
 
-		if ( ! is_admin() && ! empty( $entity->{$entity->id_field} ) ) {
+		if ( I18N::should_translate_entity_text() && ! empty( $entity->{$entity->id_field} ) ) {
 			if ( ! empty( $entity->name ) ) {
 				$entity->name = I18N::translate( $entity->name, 'album_' . $entity->{$entity->id_field} . '_name' );
 			}

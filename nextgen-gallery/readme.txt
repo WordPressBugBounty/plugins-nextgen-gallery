@@ -2,7 +2,7 @@
 Contributors: photocrati, imagely
 Tags: gallery, wordpress gallery plugin, photo gallery, image gallery, slideshow
 Requires at least: 5.5.4
-Stable tag: 4.6.0
+Stable tag: 4.6.1
 Tested up to: 7.1
 License: GPLv3
 Requires PHP: 7.4
@@ -196,6 +196,28 @@ For more information, feel free to visit the official website for the NextGEN Ga
 
 
 == Changelog ==
+
+= 4.6.1 - 11.24.2026 =
+* Fixed: Security hardening on the REST image and album routes. We recommend updating.
+* Fixed: Private galleries are kept out of the rest of the site again on databases that use mixed collations.
+* Fixed: Updating to 4.6 no longer hits a database error when the private gallery column has not been added yet.
+* Fixed: WPML translations edited in the gallery admin are no longer saved over the original gallery and album titles.
+* Fixed: Renaming a gallery now updates its WPML strings.
+* Fixed: Gallery and album links with non-Latin slugs, such as Hebrew, Arabic, Chinese, Japanese or Korean, open the right gallery again.
+* Fixed: The import folder list in Add a New Gallery is sorted by name again.
+* Fixed: "Automatically resize images after upload" is back on the Image Options tab, so you can see and change it.
+* Fixed: The gallery Images tab keeps loading when one of its images is damaged, for example after a failed WebP conversion.
+* Fixed: Bulk-deleting images now reports which items could not be deleted, instead of a general failure when the rest were deleted.
+* Fixed: The Actions column stays visible when an admin table is wider than the screen.
+* Fixed: "Reload Preview" on the gallery Customize tab now shows a fresh preview, even behind a page cache or CDN.
+* Fixed: Gallery previews in the admin are no longer blank on themes such as Salient.
+* Fixed: A license activated in Settings is recognised right away, so Add New Gallery works without reloading the page.
+* Fixed: The Imagely block's gallery picker now closes when you click away, instead of covering the next block.
+* Fixed: The legacy NextGEN Gallery block's uploader adds images to the gallery selected in its dropdown.
+* Fixed: The first-run wizard now loads on multisite and when NextGEN Pro is active.
+* Fixed: The Related Images heading shows only on single posts that have related images.
+* Fixed: Page builders such as Divi 5 finish loading on pages with a gallery.
+* Fixed: Loading gallery scripts and styles no longer logs a PHP warning about shortcode attributes.
 
 = 4.6.0 - 11.17.2026 =
 * Added: Private galleries. Make a gallery private, share it on a password-protected client page, and keep it out of every other gallery, album and search on the site.
