@@ -363,14 +363,19 @@ class Manager {
 		// master back in the web-served gallery directory, which is the exposure this moved away
 		// from (#1107), so the backup is skipped instead.
 		if ( $image_path && $backup_path && @file_exists( $image_path ) ) { // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
-			$retval = copy( $image_path, $backup_path );
+			// Silenced: a failed copy is reported through the return value, which every caller checks
+			// or logs, and the generate_image_size() call site used to silence its own copy.
+			$retval = @copy( $image_path, $backup_path ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
 
 			if ( $retval ) {
 				$this->discard_legacy_backup( $image );
+				// A path resolved before the original existed is memoised as the full size.
+				$this->flush_image_path_cache( $image, 'backup' );
 			}
 
-			// Store the dimensions of the image.
-			if ( function_exists( 'getimagesize' ) ) {
+			// Store the dimensions of the image, only for an original that was written: Pro's cart
+			// and print lab trust meta_data['backup'] to describe a file that exists (#1042).
+			if ( $retval && function_exists( 'getimagesize' ) ) {
 				$mapper = ImageMapper::get_instance();
 				if ( ! is_object( $image ) ) {
 					$image = $mapper->find( $image );
@@ -394,6 +399,81 @@ class Manager {
 		}
 
 		return $retval;
+	}
+
+	/**
+	 * Whether the import of a freshly saved image needs to keep an original of it (#1042).
+	 *
+	 * An original is only worth its storage when the import is about to change the full-size file:
+	 * a resize or re-encode, an EXIF rotation, or the automatic watermark. An image that already
+	 * fits is left byte-for-byte as uploaded, so a copy of it would double its storage for nothing;
+	 * a later edit keeps the original then (generate_image_size() for 'full', crop and rotate).
+	 *
+	 * Replacing an existing image always refreshes it: the old version's original would otherwise
+	 * stay, and Recover and Pro's print lab would serve the old photo. So does an original already
+	 * sitting at the image's path, which is what the import has always overwritten - leaving it
+	 * would hand this image whatever file another one left there.
+	 *
+	 * Errs towards keeping an original: an unreadable file or a check this cannot make answers true.
+	 *
+	 * @param object $image  The image entity, after its row was saved.
+	 * @param bool   $is_new Whether the import created the row, rather than replacing an image.
+	 * @return bool
+	 */
+	public function import_needs_backup( $image, $is_new = true ) {
+		if ( ! $is_new ) {
+			return true;
+		}
+
+		$backup_abspath = $this->get_backup_abspath( $image );
+		if ( $backup_abspath && @file_exists( $backup_abspath ) ) { // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+			return true;
+		}
+
+		$settings = Settings::get_instance();
+
+		if ( $settings->get( 'watermark_automatically_at_upload', 0 ) ) {
+			return true;
+		}
+
+		$image_abspath = $this->get_image_abspath( $image, 'full' );
+		if ( ! $image_abspath || ! @file_exists( $image_abspath ) ) { // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+			return true;
+		}
+
+		if ( $this->has_orientation_to_reset( $image_abspath ) ) {
+			return true;
+		}
+
+		return $settings->get( 'imgAutoResize', false )
+			&& $this->is_resize_needed( $image_abspath, $this->get_image_size_params( $image, 'full' ) );
+	}
+
+	/**
+	 * Whether a JPEG carries an EXIF Orientation other than 1.
+	 *
+	 * Any orientation but 1, not only the 3/6/8 that correct_exif_rotation() rotates: the metadata
+	 * sync of an unresized JPEG (sync_unresized_image_metadata()) writes Orientation back as 1, so
+	 * such a file is changed even when its pixels are kept.
+	 *
+	 * Without ext-exif the tag cannot be read here, but that sync still resets it (it goes through
+	 * PEL), so every JPEG answers true then: the check errs towards keeping an original.
+	 *
+	 * @param string $image_abspath
+	 * @return bool
+	 */
+	private function has_orientation_to_reset( $image_abspath ) {
+		if ( ! EXIFWriter::is_jpeg_file( $image_abspath ) ) {
+			return false;
+		}
+
+		if ( ! function_exists( 'exif_read_data' ) ) {
+			return true;
+		}
+
+		$exif = @exif_read_data( $image_abspath, 'exif' ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+
+		return ! empty( $exif['Orientation'] ) && 1 !== (int) $exif['Orientation'];
 	}
 
 	/**
@@ -1292,7 +1372,7 @@ class Manager {
 				return null;
 			}
 
-			// We now need to estimate the 'quality' or level of compression applied to the original JPEG: *IF* the
+			// We now need to estimate the 'quality' or level of compression applied to the lossy original: *IF* the
 			// original image has a quality lower than the $quality parameter we will end up generating a new image
 			// that is MUCH larger than the original. 'Quality' as an EXIF or IPTC property is quite unreliable
 			// and not all software honors or treats it the same way. This calculation is simple: just compare the size
@@ -1301,9 +1381,21 @@ class Manager {
 			// First we attempt to use ImageMagick if we can; it has a more robust method of calculation.
 			// Note: Some hosting environments have ImageMagick installed but without JPEG support,
 			// which causes "NoDecodeDelegateForThisImageFormat" errors. This code handles that gracefully.
-			if ( ! empty( $dimensions['mime'] ) && $dimensions['mime'] == 'image/jpeg' ) {
+			$source_mime       = empty( $dimensions['mime'] ) ? '' : $dimensions['mime'];
+			$quality_estimated = false;
+
+			if ( in_array( $source_mime, [ 'image/jpeg', 'image/webp' ], true ) ) {
+				$imagick_format   = 'JPEG';
 				$possible_quality = null;
-				$try_image_magick = true;
+
+				// Only JPEG is read. A WebP carries no encode quality to recover - measured on
+				// ImageMagick 7.1.1-43 with a WebP delegate, getImageCompressionQuality() returns
+				// 0 for every WebP, GD-written or Imagick-written, while a JPEG reports its real
+				// value from the quantization tables. Probing a WebP would therefore decode the
+				// whole original for a reading that never arrives, on the memory profile #994 and
+				// #711 were reported from. WebP uses the assumed ceiling below instead, and
+				// ngg_source_image_quality stays open for a reader that can do better. See #1044.
+				$try_image_magick = 'image/jpeg' === $source_mime;
 
 				if ( ( defined( 'NGG_DISABLE_IMAGICK' ) && NGG_DISABLE_IMAGICK )
 				|| ( function_exists( 'is_wpe' ) && ( $dimensions[0] >= 8000 || $dimensions[1] >= 8000 ) )
@@ -1312,50 +1404,116 @@ class Manager {
 				}
 
 				if ( $try_image_magick && extension_loaded( 'imagick' ) && class_exists( 'Imagick' ) ) {
-					// Check if ImageMagick supports JPEG before attempting to use it
-					if ( $this->imagick_supports_jpeg() ) {
-						try {
-							$img = new \Imagick( $image_path );
-							if ( method_exists( $img, 'getImageCompressionQuality' ) ) {
-								$possible_quality = $img->getImageCompressionQuality();
+					// Check if ImageMagick supports the source format before attempting to use it
+					if ( $this->imagick_supports_format( $imagick_format ) ) {
+						// One decode per file per request. is_resize_needed() probes through this
+						// same method and generate_image_clone() then repeats it on the unmodified
+						// file, so a full size was decoded twice - on the memory profile #994 and
+						// #711 were reported from. Keyed on mtime and size so a rewritten file is
+						// read again. See #1044.
+						static $quality_reads = [];
+
+						// PHP caches stat results, and writing an image does not clear them, so the key would
+						// not change after an in-place rewrite without this.
+						clearstatcache( true, $image_path );
+
+						$read_key = $image_path . '|' . (string) @filemtime( $image_path ) . '|' . (string) @filesize( $image_path ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+
+						if ( array_key_exists( $read_key, $quality_reads ) ) {
+							$possible_quality = $quality_reads[ $read_key ];
+							$try_image_magick = ( null !== $possible_quality );
+						} else {
+							try {
+								$img = new \Imagick( $image_path );
+								if ( method_exists( $img, 'getImageCompressionQuality' ) ) {
+									$possible_quality = $img->getImageCompressionQuality();
+								}
+								// Clean up the Imagick object
+								if ( isset( $img ) ) {
+									$img->clear();
+									$img->destroy();
+								}
+								$quality_reads[ $read_key ] = $possible_quality;
+							} catch ( \ImagickException $e ) {
+								// ImageMagick doesn't support this image format, fall back to GD calculation
+								error_log( 'NextGEN Gallery: ImageMagick ' . $imagick_format . ' support not available, falling back to GD: ' . $e->getMessage() );
+								$try_image_magick           = false;
+								$quality_reads[ $read_key ] = null;
+							} catch ( \Exception $e ) {
+								// Any other ImageMagick error, fall back to GD calculation
+								error_log( 'NextGEN Gallery: ImageMagick error, falling back to GD: ' . $e->getMessage() );
+								$try_image_magick           = false;
+								$quality_reads[ $read_key ] = null;
 							}
-							// Clean up the Imagick object
-							if ( isset( $img ) ) {
-								$img->clear();
-								$img->destroy();
-							}
-						} catch ( \ImagickException $e ) {
-							// ImageMagick doesn't support this image format, fall back to GD calculation
-							error_log( 'NextGEN Gallery: ImageMagick JPEG support not available, falling back to GD: ' . $e->getMessage() );
-							$try_image_magick = false;
-						} catch ( \Exception $e ) {
-							// Any other ImageMagick error, fall back to GD calculation
-							error_log( 'NextGEN Gallery: ImageMagick error, falling back to GD: ' . $e->getMessage() );
-							$try_image_magick = false;
 						}
 					} else {
-						// ImageMagick doesn't support JPEG, skip to GD calculation
+						// ImageMagick doesn't support the source format, skip to GD calculation
 						$try_image_magick = false;
 					}
 				}
 
 				// ImageMagick wasn't available or quality is zero so we guess it from the dimensions and filesize.
 				if ( null === $possible_quality || 0 === $possible_quality ) {
-					$filesize         = filesize( $image_path );
-					$possible_quality = ( 101 - ( ( $width * $height ) * 3 ) / $filesize );
-					$possible_quality = (int) $possible_quality;
+					if ( 'image/webp' === $source_mime ) {
+						// The bytes-per-pixel formula below is a JPEG heuristic and says nothing about
+						// WebP, which packs the same quality into far fewer bytes. With no Imagick
+						// reading, keep the requested quality rather than invent an estimate. See #1044.
+						$possible_quality = null;
+					} else {
+						$filesize         = filesize( $image_path );
+						$possible_quality = ( 101 - ( ( $width * $height ) * 3 ) / $filesize );
+						$possible_quality = (int) $possible_quality;
 
-					// An estimate at or below zero isn't a meaningful quality signal (e.g. a HiDPI
-					// clone with far more pixels than the source filesize implies) — treat it as
-					// unusable and keep the caller-supplied quality instead of degrading the image
-					// to near-blank output. See #302.
-					$possible_quality = ( $possible_quality <= 0 ) ? null : min( 100, $possible_quality );
+						// An estimate at or below zero isn't a meaningful quality signal (e.g. a HiDPI
+						// clone with far more pixels than the source filesize implies) — treat it as
+						// unusable and keep the caller-supplied quality instead of degrading the image
+						// to near-blank output. See #302.
+						$possible_quality = ( $possible_quality <= 0 ) ? null : min( 100, $possible_quality );
+					}
 				}
+
+				// The estimated quality of the source, or null when nothing could read it. WebP only
+				// has a reading where ImageMagick carries a WebP delegate, so this is the seam a site
+				// - or a test - uses to supply one. See #1044.
+				$possible_quality = apply_filters( 'ngg_source_image_quality', $possible_quality, $image_path, $source_mime );
+
+				if ( null !== $possible_quality ) {
+					$possible_quality = (int) $possible_quality;
+					$possible_quality = ( $possible_quality >= 1 && $possible_quality <= 100 ) ? $possible_quality : null;
+				}
+
+				$quality_estimated = ( null !== $possible_quality );
 
 				if ( $possible_quality !== null && $possible_quality < $quality ) {
 					$quality = $possible_quality;
 				}
 			}
+
+			// With no reading there is nothing to cap a WebP against, and both imgQuality and
+			// thumbquality ship at 100 - so every size would be written well above the 80 GD used
+			// to write, roughly doubling thumbnails and oversized uploads alike. Keep that
+			// ceiling. A lower setting still applies, so the #1044 bandwidth case works
+			// everywhere. quality_estimated stays false on purpose: this is an assumption, not a
+			// measurement, and is_resize_needed() must keep skipping on it.
+			//
+			// Follow the format being written rather than the source: a JPEG or PNG converted to
+			// WebP through the type param is a WebP on disk and inflates the same way.
+			$writes_webp = ( null !== $clone_format && isset( $format_list[ $clone_format ] ) )
+				? 'webp' === strtolower( (string) $format_list[ $clone_format ] )
+				: 'image/webp' === $source_mime;
+
+			// A reading only speaks for the codec it came from: a JPEG estimated at 95 says
+			// nothing about the WebP being written from it, so a conversion takes the ceiling
+			// even though the estimate succeeded. Only a WebP read as a WebP overrides it.
+			if ( $writes_webp && ( ! $quality_estimated || 'image/webp' !== $source_mime ) ) {
+				$ceiling = (int) apply_filters( 'ngg_webp_assumed_source_quality', 80 );
+				$ceiling = ( $ceiling >= 1 && $ceiling <= 100 ) ? $ceiling : 80;
+				$quality = min( null === $quality ? 100 : (int) $quality, $ceiling );
+			}
+
+			// Whether the quality above reflects a reading of the source rather than the caller's
+			// request. is_resize_needed() needs the difference. See #1044.
+			$result['quality_estimated'] = $quality_estimated;
 
 			$result['clone_path']      = $clone_path;
 			$result['clone_directory'] = $clone_dir;
@@ -1552,7 +1710,7 @@ class Manager {
 	 * Whether cloning an image with the given params would change it.
 	 *
 	 * The clone never upscales, so an image already within the requested bounds only changes when
-	 * another transform is requested alongside the resize, or a JPEG quality below the source's own.
+	 * another transform is requested alongside the resize, or a lossy quality below the source's own.
 	 *
 	 * @param string $image_abspath
 	 * @param array  $params
@@ -1577,12 +1735,22 @@ class Manager {
 			return true;
 		}
 
-		// Only JPEG saves honour the quality setting. The clone encodes at min( requested, estimated
-		// source quality ), so a re-encode changes compression only when the requested quality is lower.
+		// Only lossy (JPEG, WebP) saves honour the quality setting. The clone encodes at min( requested,
+		// estimated source quality ), so a re-encode changes compression only when the requested quality is lower.
 		$requested_quality = isset( $params['quality'] ) ? (int) $params['quality'] : 100;
-		if ( $requested_quality < 100 && isset( $dimensions['mime'] ) && 'image/jpeg' === $dimensions['mime'] ) {
+		if ( $requested_quality < 100 && isset( $dimensions['mime'] ) && in_array( $dimensions['mime'], [ 'image/jpeg', 'image/webp' ], true ) ) {
 			$probe          = $this->calculate_image_clone_result( $image_abspath, $image_abspath, array_merge( $params, [ 'quality' => 100 ] ) );
 			$source_quality = ( $probe && isset( $probe['quality'] ) ) ? (int) $probe['quality'] : 100;
+
+			// WebP's source quality is only readable through Imagick. With no reading the clone
+			// falls back to an assumed quality rather than a measured one, so comparing against it
+			// would re-encode the full size on every pass and compound generation loss - keep the
+			// pre-#1044 skip instead. An oversized upload still re-encodes: it takes the dimension
+			// check above. JPEG is deliberately not included - it keeps the #1043 behaviour of
+			// re-encoding on a lowered setting even when #862's guard leaves it no estimate.
+			if ( 'image/webp' === $dimensions['mime'] && $probe && empty( $probe['quality_estimated'] ) ) {
+				return false;
+			}
 
 			return $requested_quality < $source_quality;
 		}
@@ -5410,49 +5578,65 @@ class Manager {
 	 * @var int|stdClass $imageId
 	 */
 	public function delete_from_media_library( $imageId ) {
-		// Get the image.
-		if ( ! is_int( $imageId ) ) {
-			$image   = $imageId;
-			$imageId = $image->pid;
+		$postId = $this->is_in_media_library( $imageId );
+		if ( ! $postId ) {
+			return;
 		}
 
-		$postId = $this->is_in_media_library( $imageId );
-		if ( $postId ) {
-			wp_delete_post( $postId );
+		// One import is shared by every post that picked the image, so it only goes when no post
+		// still has it as its featured image. A failed query reads the same as "nobody", so the
+		// error is checked too rather than deleting on it.
+		global $wpdb;
+		$wpdb->last_error = '';
+		$still_used       = $wpdb->get_var( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- WP_Query would miss post types excluded from search.
+			$wpdb->prepare(
+				"SELECT post_id FROM $wpdb->postmeta WHERE meta_key = '_thumbnail_id' AND meta_value = %d LIMIT 1",
+				$postId
+			)
+		);
+
+		if ( $still_used || $wpdb->last_error ) {
+			return;
 		}
+
+		wp_delete_post( $postId );
 	}
 
 	/**
 	 * Determines if the given NGG image id has been uploaded to the media library
 	 *
-	 * @param integer $imageId
+	 * @param integer|object $imageId NextGEN image id, or an image object carrying one.
 	 * @return false|int attachment_id
 	 */
 	public function is_in_media_library( $imageId ) {
-		$retval = false;
-
-		// Get the image.
 		if ( is_object( $imageId ) ) {
-			$image   = $imageId;
-			$imageId = $image->pid;
+			$imageId = $imageId->pid;
 		}
 
-		// Try to find an attachment for the given image_id.
-		if ( $imageId ) {
-			$query = new \WP_Query(
-				[
-					'post_type'      => 'attachment',
-					'meta_key'       => '_ngg_image_id',
-					'meta_value_num' => $imageId,
-				]
-			);
+		$imageId = is_scalar( $imageId ) ? (int) $imageId : 0;
 
-			foreach ( $query->get_posts() as $post ) {
-				$retval = $post->ID;
-			}
+		if ( ! $imageId ) {
+			return false;
 		}
 
-		return $retval;
+		// Never matched before (#1127): imports are 'inherit', which WP_Query only matches when
+		// post_status asks for it, and 'meta_value_num' is an orderby value, not a query var.
+		// Oldest first, so sites that already collected duplicates resolve to one attachment.
+		$ids = get_posts(
+			[
+				'post_type'      => 'attachment',
+				'post_status'    => 'inherit',
+				'meta_key'       => '_ngg_image_id', // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_key -- The import marker is only queryable as meta.
+				'meta_value'     => $imageId, // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_value -- As above.
+				'fields'         => 'ids',
+				'posts_per_page' => 1,
+				'orderby'        => 'ID',
+				'order'          => 'ASC',
+				'no_found_rows'  => true,
+			]
+		);
+
+		return $ids ? (int) $ids[0] : false;
 	}
 
 	/**
@@ -5888,8 +6072,9 @@ class Manager {
 			$backup_preexisting = $backup_abspath && @file_exists( $backup_abspath ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
 
 			try {
-				// Backup the image.
-				if ( $settings->get( 'imgBackup', false ) && ! $this->backup_image( $image, true ) ) {
+				// Backup the image, when this import is about to change it or replaces an image (#1042).
+				// Before the rotation and resize, so the original is the file as uploaded.
+				if ( $settings->get( 'imgBackup', false ) && $this->import_needs_backup( $image, $is_new ) && ! $this->backup_image( $image, true ) ) {
 					$post_save_failure = __( 'Could not back up the original image.', 'nggallery' );
 				}
 
@@ -6081,17 +6266,20 @@ class Manager {
 
 			$thumbnail = null;
 
-			if ( $size == 'full' && $settings->get( 'imgBackup' ) == 1 ) {
+			// A full size already within its bounds keeps its pixels (see below), so it needs no
+			// original either - the import no longer keeps one for such an image (#1042) - unless
+			// the metadata sync below is about to reset its EXIF Orientation.
+			$keep_full = 'full' === $size && ! $this->is_resize_needed( $filename, $params );
+
+			if ( $size == 'full' && ( ! $keep_full || $this->has_orientation_to_reset( $filename ) ) && $settings->get( 'imgBackup' ) == 1 ) {
 				$backup_path = $this->resolve_backup_abspath( $image );
 
 				if ( empty( $backup_path ) || ! @file_exists( $backup_path ) ) { // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
-					// Written to the originals root, never beside the served image: this is the
-					// pre-regeneration master, which is exactly the file #1107 was about.
-					$backup_path = $this->get_backup_write_abspath( $image );
-
-					if ( $backup_path && @copy( $filename, $backup_path ) ) { // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
-						$this->discard_legacy_backup( $image );
-					} else {
+					// Through backup_image(), which writes to the originals root, never beside the
+					// served image (#1107), and stores meta_data['backup']: Pro's cart and print lab
+					// read the original's dimensions from it, and without them would print the
+					// regenerated (e.g. watermarked) file.
+					if ( ! $this->backup_image( $image, true ) ) {
 						// Not fatal - generation continues, as it did before the relocation - but
 						// the user asked for originals to be kept and this one will not be, and
 						// the 'full' size below is written over the file it would have preserved.
@@ -6210,10 +6398,10 @@ class Manager {
 
 			$clone_path = $existing_image_abpath;
 
-			// A full size already within its bounds is kept rather than re-encoded. It is decided here,
-			// after the destination gates, so the skip shares their refusals and the save/error
+			// A full size already within its bounds is kept rather than re-encoded. It is acted on
+			// here, after the destination gates, so the skip shares their refusals and the save/error
 			// contract below. Callers then get true instead of a thumbnail object.
-			if ( 'full' === $size && ! $this->is_resize_needed( $filename, $params ) ) {
+			if ( $keep_full ) {
 				$this->sync_unresized_image_metadata( $filename, $image );
 				$thumbnail = true;
 			} else {
@@ -6686,29 +6874,39 @@ class Manager {
 	 * @return bool
 	 */
 	private function imagick_supports_jpeg() {
-		static $supports_jpeg = null;
+		return $this->imagick_supports_format( 'JPEG' );
+	}
 
-		if ( $supports_jpeg !== null ) {
-			return $supports_jpeg;
+	/**
+	 * Check if ImageMagick supports an image format, e.g. 'JPEG' or 'WEBP'.
+	 *
+	 * @param string $format Imagick format name.
+	 * @return bool
+	 */
+	private function imagick_supports_format( $format ) {
+		static $supported = [];
+
+		$format = strtoupper( (string) $format );
+
+		if ( isset( $supported[ $format ] ) ) {
+			return $supported[ $format ];
 		}
 
-		$supports_jpeg = false;
+		$supported[ $format ] = false;
 
 		if ( extension_loaded( 'imagick' ) && class_exists( 'Imagick' ) ) {
 			try {
-				$imagick       = new \Imagick();
-				$formats       = $imagick->queryFormats( 'JPEG' );
-				$supports_jpeg = ! empty( $formats );
+				$imagick              = new \Imagick();
+				$supported[ $format ] = ! empty( $imagick->queryFormats( $format ) );
 				$imagick->clear();
 				$imagick->destroy();
 			} catch ( \Exception $e ) {
-				// ImageMagick error, assume no JPEG support
-				error_log( 'NextGEN Gallery: ImageMagick JPEG support check failed: ' . $e->getMessage() );
-				$supports_jpeg = false;
+				// ImageMagick error, assume the format is unsupported
+				error_log( 'NextGEN Gallery: ImageMagick ' . $format . ' support check failed: ' . $e->getMessage() );
 			}
 		}
 
-		return (bool) $supports_jpeg;
+		return $supported[ $format ];
 	}
 
 	/**

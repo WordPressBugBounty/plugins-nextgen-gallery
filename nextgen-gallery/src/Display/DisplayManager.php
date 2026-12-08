@@ -28,6 +28,23 @@ use Imagely\NGG\Display\GalleryDetector;
 class DisplayManager {
 
 	/**
+	 * Source names the imagely shortcode renders without a saved gallery or album record.
+	 *
+	 * The random_images source name plus the aliases SourceManager registers for it.
+	 *
+	 * @var string[]
+	 */
+	const IMAGELY_RANDOM_SOURCES = [ 'random_images', 'random', 'random_image' ];
+
+	/**
+	 * Images a random images imagely shortcode shows when it names no valid count; the block
+	 * editor's default, which the legacy Attach to Post picker used as well.
+	 *
+	 * @var int
+	 */
+	const IMAGELY_RANDOM_DEFAULT_COUNT = 20;
+
+	/**
 	 * Array of enqueued displayed gallery IDs
 	 *
 	 * @var array
@@ -268,6 +285,10 @@ class DisplayManager {
 	 * @return array|false The converted parameters or false if gallery/album not found
 	 */
 	public static function convert_imagely_params( $params ) {
+		if ( self::is_imagely_random_source( $params ) ) {
+			return self::convert_imagely_random_params( $params );
+		}
+
 		// Check if this is a gallery or album shortcode
 		$gallery_id = isset( $params['id'] ) ? intval( $params['id'] ) : 0;
 		$album_id   = isset( $params['album'] ) ? intval( $params['album'] ) : 0;
@@ -354,6 +375,61 @@ class DisplayManager {
 		$display_params = array_merge( $display_params, $params );
 
 		return $display_params;
+	}
+
+	/**
+	 * Whether imagely shortcode parameters ask for random images rather than a saved gallery or album.
+	 *
+	 * @param mixed $params The imagely shortcode parameters.
+	 * @return bool
+	 */
+	public static function is_imagely_random_source( $params ) {
+		if ( ! is_array( $params ) ) {
+			return false;
+		}
+
+		$source = isset( $params['src'] ) ? $params['src'] : ( isset( $params['source'] ) ? $params['source'] : '' );
+
+		return is_string( $source ) && in_array( strtolower( trim( $source ) ), self::IMAGELY_RANDOM_SOURCES, true );
+	}
+
+	/**
+	 * Converts a random images imagely shortcode to standard NGG display parameters.
+	 *
+	 * [imagely src="random_images" images="12" display="photocrati-nextgen_basic_thumbnails"]
+	 * becomes the same parameters [ngg src="random_images" maximum_entity_count="12" ...] uses. There
+	 * is no gallery or album record to read settings from, so every other attribute passes through as
+	 * a display setting, exactly as it does for the ngg shortcode.
+	 *
+	 * @param array $params The imagely shortcode parameters.
+	 * @return array
+	 */
+	private static function convert_imagely_random_params( $params ) {
+		// The renderer reads 'id' as a persisted displayed gallery and 'album' means an album
+		// shortcode; neither belongs to a random images source.
+		unset( $params['id'], $params['album'], $params['src'] );
+
+		$params['source'] = 'random_images';
+
+		// The number of images: 'images' (the block's attribute), else the ngg spelling, else the
+		// default the block editor shows. Read the same way as the editor reads it, so the count its
+		// summary card shows is the count rendered: a value below one is missing, not its absolute
+		// value.
+		$count = 0;
+		foreach ( [ 'images', 'maximum_entity_count' ] as $key ) {
+			if ( isset( $params[ $key ] ) && is_scalar( $params[ $key ] ) && intval( $params[ $key ] ) > 0 ) {
+				$count = intval( $params[ $key ] );
+				break;
+			}
+		}
+		unset( $params['images'] );
+		$params['maximum_entity_count'] = $count > 0 ? $count : self::IMAGELY_RANDOM_DEFAULT_COUNT;
+
+		if ( empty( $params['display'] ) && empty( $params['display_type'] ) ) {
+			$params['display_type'] = NGG_BASIC_THUMBNAILS;
+		}
+
+		return $params;
 	}
 
 	/**
@@ -1090,13 +1166,18 @@ class DisplayManager {
 	}
 
 	/**
-	 * Handles the imagely shortcode for both galleries and albums
+	 * Handles the imagely shortcode for galleries, albums and random images
 	 *
 	 * @param array  $params        Shortcode parameters
 	 * @param string $inner_content Inner content (unused)
 	 * @return string Rendered output
 	 */
 	public function display_imagely_shortcode( $params, $inner_content = null ) {
+		// Random images have no gallery or album record behind them (#909).
+		if ( self::is_imagely_random_source( $params ) ) {
+			return Renderer::get_instance()->display_images( self::convert_imagely_params( $params ), $inner_content );
+		}
+
 		// Check if this is a gallery or album shortcode
 		if ( isset( $params['album'] ) ) {
 			return $this->display_album_by_id( $params, $inner_content );

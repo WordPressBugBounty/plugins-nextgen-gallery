@@ -17,27 +17,6 @@ div[data-type="imagely/nextgen-album-simple"] {
 	z-index: 30;
 }
 
-div[data-type="imagely/nextgen-gallery"].is-selected > .editor-block-list__block-edit:before,
-div[data-type="imagely/nextgen-gallery"].is-hovered > .editor-block-list__block-edit:before,
-div[data-type="imagely/nextgen-gallery-simple"].is-selected > .editor-block-list__block-edit:before,
-div[data-type="imagely/nextgen-gallery-simple"].is-hovered > .editor-block-list__block-edit:before,
-div[data-type="imagely/nextgen-album-simple"].is-selected > .editor-block-list__block-edit:before,
-div[data-type="imagely/nextgen-album-simple"].is-hovered > .editor-block-list__block-edit:before {
-	outline: none !important;
-}
-
-div[data-type="imagely/nextgen-gallery"] .editor-block-list__breadcrumb,
-div[data-type="imagely/nextgen-gallery-simple"] .editor-block-list__breadcrumb,
-div[data-type="imagely/nextgen-album-simple"] .editor-block-list__breadcrumb {
-	display: none !important;
-}
-
-div[data-type="imagely/nextgen-gallery"]:focus::after,
-div[data-type="imagely/nextgen-gallery-simple"]:focus::after,
-div[data-type="imagely/nextgen-album-simple"]:focus::after {
-	box-shadow: none !important;
-}
-
 /* Popup modal when IGW is open */
 #add-ngg-gallery-modal {
 	background: white;

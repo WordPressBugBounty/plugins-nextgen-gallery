@@ -84,6 +84,12 @@ function nggallery_sortorder( $galleryID = 0 ) {
 	// phpcs:ignore WordPress.PHP.StrictInArray.MissingTrueStrict
 	if ( in_array( $presort, $sortitems ) ) {
 		$picturelist = $nggdb->get_gallery( $galleryID, $presort, $dir, false );
+
+		// A text presort is what "Update Sort Order" bakes into sortorder, so order it
+		// naturally (Img2 before Img10) as NextGEN did before the 2.0 rewrite.
+		if ( 'filename' === $presort || 'alttext' === $presort ) {
+			$picturelist = \Imagely\NGG\Util\NaturalSort::sort( $picturelist, $presort, $dir, 'pid' );
+		}
 	} else {
 		$picturelist = $nggdb->get_gallery( $galleryID, 'sortorder', $dir, false );
 	}

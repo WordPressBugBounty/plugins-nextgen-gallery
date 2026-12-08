@@ -33,7 +33,6 @@ class nggMeta {
 	 *
 	 * @param object|int $image_or_id An image object or an image ID.
 	 * @param bool       $onlyEXIF Parse only EXIF if needed.
-	 * @return bool True if metadata was successfully parsed, false otherwise.
 	 */
 	public function __construct( $image_or_id, $onlyEXIF = false ) {
 		if (is_int( $image_or_id )) {
@@ -46,7 +45,7 @@ class nggMeta {
 		$imagePath = \Imagely\NGG\DataStorage\Manager::get_instance()->get_image_abspath( $this->image );
 
 		if ( ! $imagePath || ! file_exists( $imagePath ) ) {
-			return false;
+			return;
 		}
 
 		// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
@@ -61,7 +60,7 @@ class nggMeta {
 
 			// stop here if we didn't need other meta data
 			if ($onlyEXIF) {
-				return true;
+				return;
 			}
 
 			// get the iptc data - should be in APP13
@@ -74,11 +73,7 @@ class nggMeta {
 			if ( is_callable( 'xml_parser_create' )) {
 				$this->xmp_data = $this->extract_XMP( $imagePath );
 			}
-
-			return true;
 		}
-
-		return false;
 	}
 
 	/**

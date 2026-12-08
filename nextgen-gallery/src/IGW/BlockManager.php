@@ -2,6 +2,7 @@
 
 namespace Imagely\NGG\IGW;
 
+use Imagely\NGG\DataMappers\DisplayType as DisplayTypeMapper;
 use Imagely\NGG\DataStorage\Manager as StorageManager;
 use Imagely\NGG\Display\StaticAssets;
 use Imagely\NGG\Util\Security;
@@ -40,6 +41,7 @@ class BlockManager {
 		add_action( 'init', [ $this, 'register_blocks' ] );
 		add_action( 'enqueue_block_editor_assets', [ $this, 'enqueue_post_thumbnails' ], 1 );
 		add_action( 'enqueue_block_editor_assets', [ $this, 'enqueue_gallery_conversion' ], 10 );
+		add_action( 'enqueue_block_editor_assets', [ $this, 'add_legacy_block_editor_data' ], 10 );
 		add_action( 'enqueue_block_assets', [ $this, 'ngg_enqueue_block_assets' ] );
 
 		// Adds NextGEN thumbnail support to all posts with 'thumbnail' support by adding a field for posts/pages to
@@ -208,6 +210,51 @@ class BlockManager {
 
 			register_block_type( 'imagely/nextgen-gallery', $legacy_metadata );
 		}
+	}
+
+	/**
+	 * Gives the legacy block what its placeholder needs besides the gallery titles (#1121).
+	 *
+	 * - displayTypes: display type titles keyed by name and by alias, so naming the display
+	 *   type a shortcode uses needs no REST request per block.
+	 * - canReadUnownedGalleries: /galleries/batch leaves out both deleted galleries and
+	 *   galleries the user may not read; only a user who may read every gallery can take a
+	 *   missing id as "not found".
+	 *
+	 * Runs only on block editor screens, and only where the legacy block is registered.
+	 *
+	 * @return void
+	 */
+	public function add_legacy_block_editor_data() {
+		$handle = 'imagely-nextgen-gallery-legacy-editor-script';
+		if ( ! \wp_script_is( $handle, 'registered' ) ) {
+			return;
+		}
+
+		$titles = [];
+		foreach ( (array) DisplayTypeMapper::get_instance()->find_all() as $display_type ) {
+			if ( empty( $display_type->name ) || empty( $display_type->title ) ) {
+				continue;
+			}
+			$title                         = (string) $display_type->title;
+			$titles[ $display_type->name ] = $title;
+			foreach ( (array) $display_type->aliases as $alias ) {
+				if ( is_string( $alias ) && '' !== $alias && ! isset( $titles[ $alias ] ) ) {
+					$titles[ $alias ] = $title;
+				}
+			}
+		}
+
+		$flags = JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT;
+		\wp_add_inline_script(
+			$handle,
+			'window.add_ngg_gallery_block_i18n = window.add_ngg_gallery_block_i18n || {};'
+			. 'window.add_ngg_gallery_block_i18n.canReadUnownedGalleries = '
+			. \wp_json_encode( Security::is_allowed( 'nextgen_edit_gallery_unowned' ) ) . ';'
+			. 'window.add_ngg_gallery_block_i18n.displayTypes = '
+			. \wp_json_encode( (object) $titles, $flags ) . ';',
+			'before'
+		);
 	}
 
 	/**

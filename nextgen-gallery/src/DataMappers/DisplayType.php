@@ -90,7 +90,7 @@ class DisplayType extends WPPostDriver {
 	 */
 	public function find_by_name( $name ) {
 		$cache_key = 'ngg_display_type_by_name_' . $name;
-		$cached    = wp_cache_get( $cache_key, self::CACHE_GROUP );
+		$cached    = $this->persistent_cache_get( $cache_key );
 		if ( false !== $cached ) {
 			return '' !== $cached ? $cached : null;
 		}
@@ -104,11 +104,11 @@ class DisplayType extends WPPostDriver {
 
 		if ( ! $results ) {
 			// Cache find_all() result to avoid N unbounded queries per request when aliases trigger this fallback.
-			$all = wp_cache_get( 'ngg_display_type_find_all', self::CACHE_GROUP );
+			$all = $this->persistent_cache_get( 'ngg_display_type_find_all' );
 			if ( false === $all ) {
 				$all     = $this->find_all();
 				$all_ttl = ! empty( $all ) ? DAY_IN_SECONDS : self::NEGATIVE_CACHE_TTL;
-				wp_cache_set( 'ngg_display_type_find_all', $all, self::CACHE_GROUP, $all_ttl );
+				$this->persistent_cache_set( 'ngg_display_type_find_all', $all, $all_ttl );
 			}
 			foreach ( $all as $entity ) {
 				// phpcs:ignore WordPress.PHP.StrictInArray.MissingTrueStrict
@@ -126,7 +126,7 @@ class DisplayType extends WPPostDriver {
 		// Use a short TTL for not-found entries — a transient miss (e.g. lookup before Pro registers its
 		// display types) must not be frozen as authoritative for 24 h.
 		$ttl = null !== $retval ? DAY_IN_SECONDS : self::NEGATIVE_CACHE_TTL;
-		wp_cache_set( $cache_key, null !== $retval ? $retval : '', self::CACHE_GROUP, $ttl );
+		$this->persistent_cache_set( $cache_key, null !== $retval ? $retval : '', $ttl );
 
 		return $retval;
 	}
@@ -152,12 +152,12 @@ class DisplayType extends WPPostDriver {
 		$retval = parent::save( $entity );
 		if ( $retval ) {
 			if ( $new_name ) {
-				wp_cache_delete( 'ngg_display_type_by_name_' . $new_name, self::CACHE_GROUP );
+				$this->persistent_cache_delete( 'ngg_display_type_by_name_' . $new_name );
 			}
 			if ( $old_name && $old_name !== $new_name ) {
-				wp_cache_delete( 'ngg_display_type_by_name_' . $old_name, self::CACHE_GROUP );
+				$this->persistent_cache_delete( 'ngg_display_type_by_name_' . $old_name );
 			}
-			wp_cache_delete( 'ngg_display_type_find_all', self::CACHE_GROUP );
+			$this->persistent_cache_delete( 'ngg_display_type_find_all' );
 		}
 		return $retval;
 	}
@@ -180,9 +180,9 @@ class DisplayType extends WPPostDriver {
 		$retval = parent::destroy( $entity, $skip_trash );
 		if ( $retval ) {
 			if ( $name ) {
-				wp_cache_delete( 'ngg_display_type_by_name_' . $name, self::CACHE_GROUP );
+				$this->persistent_cache_delete( 'ngg_display_type_by_name_' . $name );
 			}
-			wp_cache_delete( 'ngg_display_type_find_all', self::CACHE_GROUP );
+			$this->persistent_cache_delete( 'ngg_display_type_find_all' );
 		}
 		return $retval;
 	}
@@ -196,11 +196,11 @@ class DisplayType extends WPPostDriver {
 	public function find_by_entity_type( $entity_type ) {
 		$find_entity_types = is_array( $entity_type ) ? $entity_type : [ $entity_type ];
 
-		$all = wp_cache_get( 'ngg_display_type_find_all', self::CACHE_GROUP );
+		$all = $this->persistent_cache_get( 'ngg_display_type_find_all' );
 		if ( false === $all ) {
 			$all     = $this->find_all();
 			$all_ttl = ! empty( $all ) ? DAY_IN_SECONDS : self::NEGATIVE_CACHE_TTL;
-			wp_cache_set( 'ngg_display_type_find_all', $all, self::CACHE_GROUP, $all_ttl );
+			$this->persistent_cache_set( 'ngg_display_type_find_all', $all, $all_ttl );
 		}
 
 		$retval = null;

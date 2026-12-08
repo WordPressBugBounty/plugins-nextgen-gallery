@@ -967,6 +967,20 @@ class RoutingApp {
 			$generated_url = $base_url;
 		}
 
+		// The global $post is the page being viewed only on a singular request or inside the loop.
+		// Anywhere else (a term or post type archive description rendered before the loop) it is the
+		// first post of the listing, or nothing, and its permalink sends every link to that post (or
+		// to the domain root) instead of the url being viewed (#74).
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read-only request parameter for routing
+		if ( ! isset( $_REQUEST['p'] ) && ! is_singular() && ! in_the_loop() ) {
+			// As below when the url needs no change: keep the real base url (index.php) of default permalinks.
+			if ( strpos( $generated_url, home_url() ) !== false && strpos( $generated_url, $base_url ) === false ) {
+				$generated_url = str_replace( home_url(), $base_url, $generated_url );
+			}
+
+			return $generated_url;
+		}
+
 		$original_url   = $generated_url;
 		$param_slug     = $settings->get( 'router_param_slug', 'nggallery' );
 		$param_slug     = is_scalar( $param_slug ) ? trim( (string) $param_slug, '/' ) : '';

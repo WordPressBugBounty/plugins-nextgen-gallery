@@ -4,8 +4,8 @@
 	"name": "imagely/main-block",
 	"title": "Imagely",
 	"category": "media",
-	"description": "Insert an Imagely Gallery or Album using the simplified shortcode.",
-	"keywords": ["gallery", "album", "images", "nextgen", "imagely"],
+	"description": "Insert an Imagely Gallery, Album or Random Images using the simplified shortcode.",
+	"keywords": ["gallery", "album", "images", "random", "nextgen", "imagely"],
 	"textdomain": "nggallery",
 	"attributes": {
 		"content": {

@@ -2,6 +2,7 @@
 
 namespace Imagely\NGG\DataMapper;
 
+use Imagely\NGG\Util\NaturalSort;
 use Imagely\NGG\Util\Serializable;
 
 /**
@@ -174,6 +175,14 @@ class TableDriver extends DriverBase {
 			$int_csv = implode( ',', $ints );
 			$order   = "FIELD(`{$ident}`, {$int_csv})";
 		} else {
+			// Natural pseudo-columns are resolved in PHP (NaturalSort::apply). A caller that only
+			// speaks SQL — legacy admin lists, the RSS feed — degrades to the real column here
+			// instead of emitting an unknown one.
+			$natural_column = NaturalSort::column( $order_by );
+			if ( $natural_column ) {
+				$order_by = $natural_column;
+			}
+
 			// Security fix (SQLi): identifier whitelist via _clean_column leaves only [A-Za-z0-9_], safe to inline in ORDER BY without requiring has_column() (aliased SELECT columns like 'new_sortorder'/'ordered_by' are legitimate but not in _table_columns).
 			$order_by = $this->_clean_column( $order_by );
 			if ( '' === $order_by ) {

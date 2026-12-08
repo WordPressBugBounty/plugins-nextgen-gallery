@@ -13,6 +13,7 @@ use Imagely\NGG\DisplayedGallery\SourceManager;
 use Imagely\NGG\DisplayType\ControllerFactory;
 use Imagely\NGG\PrivateGalleries\Visibility;
 use Imagely\NGG\Settings\Settings;
+use Imagely\NGG\Util\NaturalSort;
 use Imagely\NGG\Util\Transient;
 
 /**
@@ -142,6 +143,9 @@ class DisplayedGallery extends Model {
 	// Sources allowed to override the global maximum_entity_count; shared by the constructor and
 	// get_maximum_entity_count() so the two stay in sync.
 	const MAX_COUNT_SOURCES = [ 'tag', 'tags', 'image_tag', 'image_tags', 'random_images', 'recent_images', 'random', 'recent' ];
+
+	// Sampling passes the alternate random method makes before filling the rest with ORDER BY RAND().
+	const RANDOM_ID_ATTEMPTS = 10;
 
 	/**
 	 * Maximum entity count.
@@ -361,8 +365,9 @@ class DisplayedGallery extends Model {
 			? $this->order_direction
 			: $settings->get( 'galSortDir' );
 
+		// Natural pseudo-columns are valid order_by values too; they are resolved below.
   // phpcs:ignore WordPress.PHP.StrictInArray.MissingTrueStrict
-		$sort_by = in_array( strtolower( $this->order_by ), array_merge( ImageMapper::get_instance()->get_column_names(), [ 'rand()' ] ) )
+		$sort_by = ( NaturalSort::column( $this->order_by ) || in_array( strtolower( $this->order_by ), array_merge( ImageMapper::get_instance()->get_column_names(), [ 'rand()' ] ) ) )
 			? $this->order_by
 			: $settings->get( 'galSort' );
 
@@ -514,8 +519,8 @@ class DisplayedGallery extends Model {
 			}
 		}
 
-		// Private galleries render only on their unlocked client page. Added before the random
-		// source copies the where clauses into its sub-query.
+		// Private galleries render only on their unlocked client page. Added before the random and
+		// recent sources copy the where clauses into their sub-queries.
 		$hidden_gallery_ids = $this->get_hidden_gallery_ids();
 		if ( $hidden_gallery_ids ) {
 			$mapper->where( [ 'galleryid NOT IN %s', $hidden_gallery_ids ] );
@@ -526,6 +531,43 @@ class DisplayedGallery extends Model {
 		if ( in_array( $this->source, [ 'recent', 'recent_images' ] ) ) {
 			$sort_direction = 'DESC';
 			$sort_by        = apply_filters( 'ngg_recent_images_sort_by_column', 'imagedate' );
+
+			// The recent source has no gallery filter, so the extras join below would run over the
+			// whole pictures table before the LIMIT applies. On large libraries MySQL then refuses the
+			// statement once its estimate passes max_join_size, and the display renders no images (GH
+			// issue #1336). Pick the newest pids from the pictures table alone first, outside the extras
+			// rewrite, so the join only sees the rows that can be returned. The column comes from a
+			// filter: only a real column of the table may reach the sub-query; anything else keeps the
+			// original single query.
+			//
+			// get_entity_count() passes no limit: cap the sub-query at the maximum entity count, the
+			// most that count reports anyway. With no usable cap either (a maximum of 0), keep the
+			// original unlimited query rather than return nothing.
+			$sub_limit = (int) $limit; // SQLi hardening: LIMIT is interpolated, cast it.
+			if ( $sub_limit < 1 ) {
+				$sub_limit = $this->get_maximum_entity_count();
+			}
+
+			if ( $sub_limit > 0 && is_string( $sort_by ) && $mapper->has_column( $sort_by ) ) {
+				// The outer query keeps its own LIMIT/OFFSET, so the sub-query has to cover the offset too.
+				$sub_limit += max( 0, (int) $offset );
+
+				$where_clauses = [];
+				foreach ( $mapper->where_clauses as $where ) {
+					$where_clauses[] = '(' . $where . ')';
+				}
+				$old_where_sql = $where_clauses ? 'WHERE ' . implode( ' AND ', $where_clauses ) : '';
+
+				$table_name = $mapper->get_table_name();
+				$order_sql  = "`{$sort_by}` DESC";
+				if ( $image_key !== $sort_by ) {
+					$order_sql .= ", `{$image_key}` ASC";
+				}
+
+				$noExtras              = '/*NGG_NO_EXTRAS_TABLE*/';
+				$sub_where             = "SELECT `{$image_key}` FROM `{$table_name}` i {$old_where_sql} ORDER BY {$order_sql} LIMIT {$sub_limit}";
+				$mapper->where_clauses = [ " {$noExtras} `{$image_key}` IN (SELECT `{$image_key}` FROM ({$sub_where}) o) {$noExtras}" ];
+			}
 		} elseif ( $this->source == 'random_images' && empty( $this->entity_ids ) ) {
 			// A gallery with source=random and a non-empty entity_ids is treated as source=images & image_ids=(entity_ids)
 			// In this case however source is random but no image ID are pre-filled.
@@ -574,12 +616,25 @@ class DisplayedGallery extends Model {
 						$image_ids = $wpdb->get_col( "SELECT `pictures`.`pid` FROM {$wpdb->nggpictures} `pictures` {$old_where_sql} LIMIT {$total_int}" );
 					} else {
 						// Start retrieving random ID from the DB and hope they exist; continue looping until our count is full.
-						$segments        = ceil( $limit / 4 );
-						$image_ids_count = count( $image_ids );
-						while ( $image_ids_count < $limit ) {
-							$newID           = $this->_query_random_ids_for_cache( $segments, $old_where_sql );
-							$image_ids       = array_merge( array_unique( $image_ids ), $newID );
+						// Passes overlap, so only distinct IDs count toward the limit. Counting the repeats
+						// ended the loop early and the gallery showed fewer images than requested (#909).
+						$segments        = (int) ceil( $limit / 4 );
+						$attempts        = 0;
+						$image_ids_count = 0;
+						while ( $image_ids_count < $limit && $attempts < self::RANDOM_ID_ATTEMPTS ) {
+							$new_ids         = array_map( 'intval', (array) $this->_query_random_ids_for_cache( $segments, $old_where_sql ) );
+							$image_ids       = array_values( array_unique( array_merge( $image_ids, $new_ids ) ) );
 							$image_ids_count = count( $image_ids );
+							++$attempts;
+						}
+
+						// The sampling never returns an ID that no number from 3 to 9 divides, so it can keep
+						// missing images; fill whatever is still missing with a plain random pick.
+						if ( $image_ids_count < $limit ) {
+							$image_ids = array_merge(
+								$image_ids,
+								$this->_query_random_ids_to_fill( $limit - $image_ids_count, $old_where_sql, $image_ids )
+							);
 						}
 					}
 
@@ -612,6 +667,12 @@ class DisplayedGallery extends Model {
 				$sub_where             = "SELECT `{$image_key}` FROM `{$table_name}` i {$old_where_sql} ORDER BY RAND() LIMIT {$limit_int}";
 				$mapper->where_clauses = [ " {$noExtras} `{$image_key}` IN (SELECT `{$image_key}` FROM ({$sub_where}) o) {$noExtras}" ];
 			}
+		}
+
+		// Natural order has to be resolved in PHP over the whole set, before the LIMIT below.
+		$natural_column = NaturalSort::column( $sort_by );
+		if ( $natural_column && NaturalSort::apply( $mapper, $natural_column, $sort_direction ) ) {
+			$sort_by = false;
 		}
 
 		// Apply a sorting order.
@@ -698,6 +759,45 @@ class DisplayedGallery extends Model {
                     LIMIT {$limit_int}"
 		);
 		// phpcs:enable WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+	}
+
+	/**
+	 * Picks random image IDs the alternate random method's sampling did not find.
+	 *
+	 * @param int    $count     How many IDs are still needed.
+	 * @param string $where_sql Already prepared WHERE clause that scopes the images.
+	 * @param int[]  $exclude   IDs already picked.
+	 * @return int[]
+	 */
+	protected function _query_random_ids_to_fill( $count, $where_sql = '', $exclude = [] ) {
+		global $wpdb;
+
+		$count_int = (int) $count;
+		if ( $count_int < 1 ) {
+			return [];
+		}
+
+		if ( empty( $where_sql ) ) {
+			$where_sql = 'WHERE 1=1';
+		}
+
+		// SQLi hardening: force every PID to int before the NOT IN() interpolation.
+		$exclude_ids = array_filter( array_map( 'intval', (array) $exclude ) );
+		$exclude_sql = $exclude_ids ? ' AND `pictures`.`pid` NOT IN (' . implode( ',', $exclude_ids ) . ')' : '';
+
+		// $where_sql is an already prepared clause generated by the DataMapper, as in _query_random_ids_for_cache().
+		//
+		// phpcs:disable WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.DirectDatabaseQuery.DirectQuery
+		$ids = $wpdb->get_col(
+			"SELECT `pictures`.`pid` FROM {$wpdb->nggpictures} `pictures`
+                    {$where_sql}{$exclude_sql}
+                    ORDER BY RAND()
+                    LIMIT {$count_int}"
+		);
+		// phpcs:enable WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+
+		return array_map( 'intval', (array) $ids );
 	}
 
 	/**

@@ -6,11 +6,11 @@
  * ADD UNIQUE INDEX fails on a table that already contains duplicates.
  *
  * Runs once per site on success, and is attempted at most twice in total. The key
- * this prepares for is now only created on a table the request just created (see
- * nggallery_record_missing_pictures_guard() for why an existing table is not migrated), so the
- * key-existence exit below can no longer be relied on to stop the work repeating -- on an
- * existing table it would never be satisfied, and the ADD INDEX, self-join DELETE and DROP INDEX
- * would re-run on every version bump and module-list change forever. What bounds it now is
+ * this prepares for is not created inside the upgrade on an existing table (that is
+ * Migrations\AddPicturesUniqueKey's job, in a later cron request, and only after this has
+ * succeeded), so the key-existence exit below cannot be relied on to stop the work repeating --
+ * on an existing table it is not satisfied yet, and the ADD INDEX, self-join DELETE and DROP INDEX
+ * would re-run on every version bump and module-list change until it was. What bounds it now is
  * ngg_pictures_dedupe_done on success plus a recorded attempt count on failure: a pass that
  * failed or whose request was killed mid-DELETE leaves the duplicate rows #781 created *and*
  * ngg_dedupe_tmp_idx behind, and nothing short of uninstall clears the done marker, so marking
@@ -26,10 +26,19 @@
  * removed. Everything past that point is idempotent, so paying one attempt for a transient
  * failure is the cheaper mistake.
  *
- * It still runs, rather than being dropped with the migration, because removing the duplicate
- * rows #781's Scan Folder race created is worth doing on its own -- those rows are what a site
- * owner actually sees -- and 4.4.0/4.4.1 were already doing it. What is deferred to #941 is the
- * UNIQUE KEY, not the cleanup.
+ * Removing the duplicate rows #781's Scan Folder race created is worth doing on its own -- those
+ * rows are what a site owner actually sees -- and it is also the precondition for the key:
+ * Migrations\AddPicturesUniqueKey waits for ngg_pictures_dedupe_done before it builds anything.
+ *
+ * Only rows whose filenames are byte-for-byte identical are duplicates. The join's `=` compares
+ * under the column's collation, which for every utf8mb4/utf8 collation WordPress uses is
+ * case-insensitive and pads trailing spaces, so on its own it also matched "Photo.jpg" against
+ * "photo.jpg" -- two different files on a case-sensitive filesystem, which is what most hosts
+ * run, and which an upload can legitimately produce (get_unique_abspath() asks the filesystem,
+ * not the database). Deleting one of them removes a real image's gallery entry, the outcome #941
+ * calls worse than doing nothing. The collation `=` stays, because it is what lets the join use
+ * the temporary index; the BINARY comparison beside it only filters the rows that index finds.
+ * The race only ever inserted the same name twice, so nothing it created is spared.
  *
  * @param string $nggpictures Fully prefixed table name.
  */
@@ -40,7 +49,7 @@ function nggallery_dedupe_pictures_table( $nggpictures ) {
 	// interrupted pass is retried. This bound is what keeps that from becoming the unbounded
 	// re-scan #935 closed.
 	$attempts     = (int) get_option( 'ngg_pictures_dedupe_attempts', 0 );
-	$max_attempts = 2;
+	$max_attempts = \Imagely\NGG\Migrations\AddPicturesUniqueKey::DEDUPE_MAX_ATTEMPTS;
 
 	if ( $attempts >= $max_attempts ) {
 		// Giving up is itself an outcome that has to be cleaned up after and reported. Returning
@@ -58,10 +67,9 @@ function nggallery_dedupe_pictures_table( $nggpictures ) {
 	// without counting, which made the bound fictional on the tables most likely to hit it.
 	update_option( 'ngg_pictures_dedupe_attempts', $attempts + 1, false );
 
-	// A prior run already added the UNIQUE KEY nggallery_add_pictures_unique_key() creates
-	// further down in nggallery_install() -- once that's true the table can no longer contain
-	// duplicates, so skip re-scanning it on every request instead of unconditionally re-running
-	// this every time nggallery_install() executes.
+	// The table already carries the UNIQUE KEY -- a full-column one from 4.4.0/4.4.1, or the
+	// prefixed one a fresh install or Migrations\AddPicturesUniqueKey adds -- so it can no longer
+	// contain duplicates; skip re-scanning it instead of re-running this on every upgrade.
 	// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- One-off information_schema lookup during install; it must read the live schema, so no cache.
 	$unique_key_exists = $wpdb->get_var(
 		$wpdb->prepare(
@@ -88,14 +96,18 @@ function nggallery_dedupe_pictures_table( $nggpictures ) {
 	// nested-loop scan whose cost grows with the square of the row count, which is what turns
 	// this into a multi-minute, lock-heavy operation on tables with tens of thousands of rows.
 	// A plain (non-unique) index lets the join use an index lookup instead; it's dropped again
-	// once the dedupe is done, since the real UNIQUE KEY covering the same columns is added by
-	// nggallery_add_pictures_unique_key() right after the schema pass.
+	// once the dedupe is done, since the real UNIQUE KEY covering the same columns is added
+	// afterwards by Migrations\AddPicturesUniqueKey.
 	//
 	// filename is VARCHAR(255); at utf8mb4 (4 bytes/char) that alone is 1020 bytes, already over
-	// MyISAM's 1000-byte max key length before galleryid (8 bytes) is even added. A plain index
-	// has no workaround for that on MyISAM (unlike a UNIQUE key, where MariaDB transparently
-	// falls back to a hash index for over-length keys -- which is why the full-column
-	// unique_gallery_filename key released in 4.4.0 survived on MariaDB MyISAM alone).
+	// MyISAM's 1000-byte max key length before galleryid (8 bytes) is even added, and over InnoDB's
+	// 767-byte column limit under ROW_FORMAT=COMPACT. A plain index has no workaround for either.
+	// A UNIQUE key on MariaDB 10.4+ MyISAM does -- the server silently builds it as a HASH index
+	// instead -- but that rescue covers MyISAM only: MariaDB InnoDB COMPACT still refuses the full
+	// column (1709), as do MySQL MyISAM (1071, 1000 bytes) and MySQL InnoDB COMPACT (1071, 767
+	// bytes), on every version. Measured on MySQL 5.7/8.0 and MariaDB 10.3/10.4/12.3 for #941. So
+	// the hash fallback is why 4.4.0's full-column key survived on some MariaDB MyISAM tables; it
+	// never settled the question for the permanent key, which is why that key is now a prefix.
 	//
 	// Named here, rather than inlined as a bare literal, because this exact line has already
 	// been rewritten three times in three weeks (#781, #934, and this fix) -- the next edit
@@ -149,11 +161,15 @@ function nggallery_dedupe_pictures_table( $nggpictures ) {
 	// cannot leave the next one free to start the same scan again. The index is in place by this
 	// point, so what follows is the bounded, indexed form #939 measured -- not the unindexed
 	// nested-loop scan that took 566s on ~40k MyISAM rows before that fix.
+	//
+	// BINARY on both sides makes the match exact; see the docblock for why the collation `=` alone
+	// deleted distinct images, and why it is kept as well.
 	$deleted = $wpdb->query(
 		"DELETE p1 FROM `{$nggpictures}` p1
 		INNER JOIN `{$nggpictures}` p2
 			ON p1.galleryid = p2.galleryid
 			AND p1.filename = p2.filename
+			AND BINARY p1.filename = BINARY p2.filename
 			AND p1.pid > p2.pid"
 	);
 
@@ -340,27 +356,18 @@ function nggallery_missing_columns( $table, $sql ) {
 }
 
 /**
- * Records that an existing pictures table has no duplicate-image guard, and does not migrate it.
+ * Records that an existing pictures table has no duplicate-image guard.
  *
- * The guard and the dedupe that prepares for it are one decision, not two. The dedupe's only
- * early exit is the key existing, so running it on a table that will never receive the key
- * re-runs ADD INDEX, the self-join DELETE and DROP INDEX on every version bump and module-list
- * change, forever, for a guard that never arrives (#935 added that exit expressly so the work
- * happens once per site). So on an existing table neither step runs.
+ * The key is not created here. This runs inside Installer::update(), which any visitor's request
+ * can reach, and #934 is a site-down report whose mechanism is exactly a long ALTER holding a
+ * table-level lock inline there. The key is added by Migrations\AddPicturesUniqueKey instead, in
+ * a cron request, with online DDL where the engine supports it and a row limit where it does not
+ * (#941, where the build times on populated tables are recorded).
  *
- * Creating the key here instead was considered and rejected. #941 deferred exactly this
- * migration on purpose, pending 4.4.0 telemetry that has not been collected, and it names a
- * hash-column design as the preferred shape over a 191-character prefix -- shipping the prefix
- * migration now pre-empts that decision. The cost side is unmeasured in the direction that
- * matters: #939 timed the *temp* index at 0.213s on ~40k MyISAM rows, but no issue in this
- * lineage has ever timed ADD UNIQUE KEY on a populated table, and #934 is a site-down report
- * whose mechanism is precisely a long ALTER holding a table-level lock inline from
- * Installer::update() on an ordinary page request. An unmeasured bound is not a bound.
- *
- * What this does instead is make the skipped population visible: the reason is stored locally
- * and reported on the weekly check-in (UsageTracking::get_data()), so #941 can size what was
- * left behind rather than infer it. Sites whose engine accepted the full-column key keep it --
- * dbDelta() never drops an index.
+ * This option is what tells that migration it has work to do, and it rides on the weekly check-in
+ * (UsageTracking::get_data()) and the system info, so the population is visible either way. Sites
+ * whose table already carries the key under this name -- the full-column one 4.4.0/4.4.1 created,
+ * MariaDB's HASH variant of it, or a fresh install's prefixed one -- never reach the write below.
  *
  * @param string $nggpictures Fully prefixed table name.
  */
@@ -402,14 +409,20 @@ function nggallery_record_missing_pictures_guard( $nggpictures ) {
 	}
 
 	update_option( 'ngg_pictures_guard_deferred', 'rows:' . (int) $rows, false );
+
+	// A newly recorded absence starts the migration afresh. Its state can only be left over from
+	// an earlier time this table was guarded -- the migration clears this option when it
+	// succeeds -- so a 'done' recorded then would otherwise stop it ever running again for a key
+	// that has since been dropped.
+	\Imagely\NGG\Migrations\AddPicturesUniqueKey::reset();
 }
 
 /**
  * Adds the duplicate-image guard to the pictures table.
  *
- * Only ever called on a table the current request just created. Creating it on a populated
- * table is the #934 lock-storm migration #941 deferred, and is not this function's job -- see
- * nggallery_record_missing_pictures_guard().
+ * Only ever called on a table the current request just created. A populated table gets the same
+ * key from Migrations\AddPicturesUniqueKey, in a cron request -- building it inline here is the
+ * #934 lock-storm shape.
  *
  * The key indexes a filename *prefix* rather than the whole column, because filename is
  * VARCHAR(255) and at utf8mb4 that is 1020 bytes -- past InnoDB's 767-byte per-column prefix
@@ -424,13 +437,14 @@ function nggallery_record_missing_pictures_guard( $nggpictures ) {
 function nggallery_add_pictures_unique_key( $nggpictures ) {
 	global $wpdb;
 
-	// Named rather than inlined because the surrounding byte budget, not the number, is what a
-	// future edit has to preserve -- see the docblock above.
-	$unique_key_filename_prefix = 191;
+	// One definition, shared with the migration, so a fresh table and a migrated one always end
+	// up with the same key. The byte budget, not the number, is what an edit has to preserve --
+	// see the docblock above.
+	$unique_key_filename_prefix = (int) \Imagely\NGG\Migrations\AddPicturesUniqueKey::FILENAME_PREFIX;
 
 	// $wpdb->prepare() has no placeholder for table or column identifiers; $nggpictures is a
-	// fully-prefixed table name built by the caller and the prefix is an integer literal
-	// assigned above, neither of them user input.
+	// fully-prefixed table name built by the caller and the prefix is an integer constant,
+	// neither of them user input.
 	// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.DirectDatabaseQuery.SchemaChange, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 	$key_added = $wpdb->query( "ALTER TABLE `{$nggpictures}` ADD UNIQUE KEY `unique_gallery_filename` (galleryid, filename({$unique_key_filename_prefix}))" );
 	$key_error = $wpdb->last_error;
@@ -465,25 +479,33 @@ function nggallery_install( $installer ) {
 	// to make on a guess, so they all skip.
 	$pictures_table_existed = nggallery_table_exists( $nggpictures );
 
-	// An existing table is neither deduped nor given the key. The two are one decision: the
-	// dedupe's only early exit is that key existing (#935 added it so the work happens once per
-	// site), so deduping a table that will never receive the key re-runs an index build and a
-	// self-join DELETE on every version bump forever. Migrating instead is what #941 deferred on
-	// purpose. The absence is recorded for #941's telemetry rather than left silent.
-	//
-	// The dedupe therefore runs on no existing table at all, which also settles the #960
-	// symptom: on a missing table every statement in it failed, and the first failure recorded
-	// "could not add a temporary index before deduplicating the pictures table", whose real
-	// cause was simply that the table was absent.
+	// Only an existing table is deduped, recorded and handed to the key migration. A table this
+	// request is about to create is empty and gets the key straight after the schema pass
+	// (nggallery_add_pictures_unique_key() below), and a missing table is not deduped at all,
+	// which settles the #960 symptom: on a missing table every statement in the dedupe failed,
+	// and the first failure recorded "could not add a temporary index before deduplicating the
+	// pictures table", whose real cause was simply that the table was absent.
 	if ( true === $pictures_table_existed ) {
 		nggallery_record_missing_pictures_guard( $nggpictures );
 
-		// Clean up the duplicate rows #781's race created, once per site. The UNIQUE KEY that
-		// would stop them coming back is a separate, deferred decision -- see the function's
-		// docblock.
+		// Clean up the duplicate rows #781's race created, once per site. The key cannot be built
+		// while they are there.
 		if ( ! get_option( 'ngg_pictures_dedupe_done' ) ) {
 			nggallery_dedupe_pictures_table( $nggpictures );
 		}
+
+		// The key itself is added by Migrations\AddPicturesUniqueKey in a cron request, never
+		// here: this runs inside Installer::update(), which any visitor's request can reach, and an
+		// index build holding the table lock there is #934's mechanism.
+		//
+		// report() repeats an outcome that left the table unguarded: Installer::update() deleted
+		// ngg_upgrade_error a moment ago, so without it the notice would last one release. rearm()
+		// then gives that outcome one more bounded round of attempts in this release (a busy
+		// moment passes, colliding names get renamed), keeping the notice until an attempt shows
+		// otherwise. schedule() queues the cron request, or reports that WP-Cron is not running.
+		\Imagely\NGG\Migrations\AddPicturesUniqueKey::report();
+		\Imagely\NGG\Migrations\AddPicturesUniqueKey::rearm();
+		\Imagely\NGG\Migrations\AddPicturesUniqueKey::schedule();
 	}
 
 	// Create pictures table.
@@ -510,13 +532,13 @@ function nggallery_install( $installer ) {
 	// request. That is the mechanism of #934, a site-down report reproduced at 165k rows, and
 	// #941 deferred exactly this migration on purpose pending 4.4.0 telemetry.
 	//
-	// So the key is created explicitly after the schema pass, and only on a table this request
-	// just created (see nggallery_add_pictures_unique_key() below). An existing table without the
-	// key keeps today's behaviour -- no guard, no migration, no lock -- and records
-	// ngg_pictures_guard_deferred so #941 can size and target it. Existing tables that already
-	// carry the full-length key are untouched either way: dbDelta() never drops an index, and it
-	// matches indices ignoring sub-parts (wp-admin/includes/upgrade.php,
-	// $indices_without_subparts).
+	// So the key is created explicitly, never through this string. A table this request just
+	// created gets it right after the schema pass (nggallery_add_pictures_unique_key() below). An
+	// existing table without it records ngg_pictures_guard_deferred above, and
+	// Migrations\AddPicturesUniqueKey adds the key later in a cron request, with online DDL or a
+	// row limit -- never inline here. Existing tables that already carry the full-length key are
+	// untouched either way: dbDelta() never drops an index, and it matches indices ignoring
+	// sub-parts (wp-admin/includes/upgrade.php, $indices_without_subparts).
 	$sql = 'CREATE TABLE ' . $nggpictures . " (
         pid BIGINT(20) NOT NULL AUTO_INCREMENT ,
         image_slug VARCHAR(255) NOT NULL ,
@@ -559,8 +581,8 @@ function nggallery_install( $installer ) {
 	// yet -- which is also why this placement sidesteps the prefix-versus-dedupe mismatch
 	// entirely (the dedupe compares whole filenames, this key compares 191 characters, and on an
 	// empty table the two cannot disagree). Both conditions must be positive answers: null from
-	// either probe means the database could not say, and creating the key on a table that turns
-	// out to be populated is the migration this PR deliberately does not perform.
+	// either probe means the database could not say, and building the key inline on a table that
+	// turns out to be populated is exactly what the migration exists to avoid.
 	if ( false === $pictures_table_existed && true === nggallery_table_exists( $nggpictures ) ) {
 		nggallery_add_pictures_unique_key( $nggpictures );
 	}

@@ -2,7 +2,7 @@
 Contributors: photocrati, imagely
 Tags: gallery, wordpress gallery plugin, photo gallery, image gallery, slideshow
 Requires at least: 5.5.4
-Stable tag: 4.6.2
+Stable tag: 4.7.0
 Tested up to: 7.2
 License: GPLv3
 Requires PHP: 7.4
@@ -196,6 +196,23 @@ For more information, feel free to visit the official website for the NextGEN Ga
 
 
 == Changelog ==
+
+= 4.7.0 - 12.08.2026 =
+* Added: A Random Images mode in the Imagely block.
+* Added: Natural sort order for images sorted by Alt & Title Text or File name, so Img2 comes before Img10.
+* Added: The legacy NextGEN Gallery block shows which gallery or album it holds in the editor.
+* Improved: The Image quality setting now applies to the WebP images NextGEN creates.
+* Improved: Imports keep a backup of the original only when they change the image (resize, rotation or watermark), which saves disk space.
+* Improved: A gallery's Sort Images menu explains when the site-wide sort order overrides it.
+* Improved: The Add Items picker in the album editor shows full gallery and album names on hover.
+* Improved: The Imagely block can be moved and deleted from the standard block toolbar.
+* Improved: The same file can no longer be added to a gallery twice. Existing sites get this protection in the background after updating, and a gallery that already holds duplicate files is left as it is.
+* Fixed: NextGEN's object cache no longer fills Redis or Memcached to its memory limit, and old cache entries are cleaned up.
+* Fixed: Recent Images galleries show their images again on large libraries.
+* Fixed: A NextGEN featured image is no longer imported into the Media Library again on every save in the block editor.
+* Fixed: Basic Thumbnails AJAX pagination keeps working on archive pages such as WooCommerce product categories.
+* Fixed: The Fancybox lightbox no longer switches to its old Internet Explorer mode on some sites.
+* Fixed: PHP 8.5 deprecation notices from the legacy image metadata and database classes.
 
 = 4.6.2 - 12.01.2026 =
 * Fixed: Security hardening on Shutter, slideshow and "apply to all images" lightbox links. We recommend updating.

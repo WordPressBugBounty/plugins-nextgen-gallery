@@ -236,9 +236,12 @@ function media_upload_nextgen_form( $errors ) {
 		// SQLi hardening: allowlist sort column + direction read from plugin options before interpolating into ORDER BY.
 		$allowed_sort_cols = [ 'pid', 'sortorder', 'imagedate', 'filename', 'alttext', 'galleryid' ];
 		$gal_sort          = isset( $ngg->options['galSort'] ) ? (string) $ngg->options['galSort'] : 'sortorder';
-		$gal_sort          = in_array( $gal_sort, $allowed_sort_cols, true ) ? $gal_sort : 'sortorder';
-		$gal_sort_dir      = ( isset( $ngg->options['galSortDir'] ) && 'DESC' === strtoupper( (string) $ngg->options['galSortDir'] ) ) ? 'DESC' : 'ASC';
-		$start_int         = absint( $start ); // Cast LIMIT offset to int to block injection via $start.
+		// This list is raw SQL, so a natural pseudo-column degrades to its real column.
+		$natural_sort_col = \Imagely\NGG\Util\NaturalSort::column( $gal_sort );
+		$gal_sort         = $natural_sort_col ? $natural_sort_col : $gal_sort;
+		$gal_sort         = in_array( $gal_sort, $allowed_sort_cols, true ) ? $gal_sort : 'sortorder';
+		$gal_sort_dir     = ( isset( $ngg->options['galSortDir'] ) && 'DESC' === strtoupper( (string) $ngg->options['galSortDir'] ) ) ? 'DESC' : 'ASC';
+		$start_int        = absint( $start ); // Cast LIMIT offset to int to block injection via $start.
 
 		// Using %i in $wpdb->prepare() to signify column identifiers was only added in WP 6.2
 		//

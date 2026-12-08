@@ -54,5 +54,12 @@ class Manager {
 		 * @noinspection PhpUndefinedClassInspection
 		 */
 		\WP_CLI::add_command( 'ngg settings', '\Imagely\NGG\WPCLI\Settings' );
+
+		/**
+		 * Add schema command.
+		 *
+		 * @noinspection PhpUndefinedClassInspection
+		 */
+		\WP_CLI::add_command( 'ngg schema', '\Imagely\NGG\WPCLI\Schema' );
 	}
 }

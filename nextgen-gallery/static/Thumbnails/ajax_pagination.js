@@ -21,12 +21,24 @@ jQuery(function ($) {
 
 				self.toggle_busy(true);
 
+				var href = $this.attr('href');
+
 				$.get({
-					url: $this.attr('href'),
+					url: href,
 					headers: {'X-NGG-Pagination-Request': true},
 					success: function (response) {
 						var html = $(response);
-						$gallery.replaceWith(html.find('div[id*="ngg-gallery-' + gallery_id + '"]'));
+						// The same shortcode twice on a page (a term description and a widget) renders twice in the
+						// response; one copy replaces the clicked gallery, or every click would add another.
+						var $replacement = html.find('div[id*="ngg-gallery-' + gallery_id + '"]').first();
+
+						// A response without this gallery would replace it with nothing; open the page instead.
+						if (!$replacement.length) {
+							window.location.href = href;
+							return;
+						}
+
+						$gallery.replaceWith($replacement);
 
 						// Let the user know that we've refreshed the content
 						$(document).trigger('refreshed');
@@ -35,9 +47,17 @@ jQuery(function ($) {
 						const event = new Event('nextgen_page_refreshed');
 						document.dispatchEvent(event);
 					}
-				}).always(function () {
-					self.toggle_busy(false);
-				});
+				})
+					.fail(function (xhr) {
+						// The server answered with an error (a 404, a 500): follow the link as if it had no AJAX
+						// handler. Status 0 is an aborted request, e.g. the visitor already left the page.
+						if (xhr && xhr.status > 0) {
+							window.location.href = href;
+						}
+					})
+					.always(function () {
+						self.toggle_busy(false);
+					});
 			});
 		},
 

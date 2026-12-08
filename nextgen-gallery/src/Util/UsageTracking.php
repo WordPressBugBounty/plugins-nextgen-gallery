@@ -243,6 +243,10 @@ class UsageTracking {
 		// left behind from this rather than by inspecting sites by hand. '' when nothing was
 		// deferred, so the deferred and never-examined populations stay distinguishable.
 		$settings['pictures_guard_deferred'] = (string) get_option( 'ngg_pictures_guard_deferred', '' );
+		// What the #941 migration did with that population: pending, done, present,
+		// skipped_rows, skipped_duplicates, skipped_dedupe or failed. '' where it never had
+		// anything to do.
+		$settings['pictures_guard_migration'] = \Imagely\NGG\Migrations\AddPicturesUniqueKey::get_status();
 
 		// Private galleries, for the "Delivered" activation level. Counts only, no visitor data.
 		$private = $this->get_private_gallery_info();

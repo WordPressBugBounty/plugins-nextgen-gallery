@@ -2290,6 +2290,33 @@ class C_Gallery_Storage extends C_Component
         return $retval;
     }
     /**
+     * Whether ImageMagick can decode a format, e.g. 'JPEG' or 'WEBP'.
+     *
+     * @param string $format Imagick format name.
+     * @return bool
+     */
+    public static function imagick_supports_format($format)
+    {
+        static $supported = array();
+        $format = strtoupper((string) $format);
+        if (isset($supported[$format])) {
+            return $supported[$format];
+        }
+        $supported[$format] = false;
+        if (extension_loaded('imagick') && class_exists('Imagick')) {
+            try {
+                $imagick = new Imagick();
+                $supported[$format] = !empty($imagick->queryFormats($format));
+                $imagick->clear();
+                $imagick->destroy();
+            } catch (Exception $e) {
+                // ImageMagick error, assume the format is unsupported
+                error_log('NextGEN Gallery: ImageMagick ' . $format . ' support check failed: ' . $e->getMessage());
+            }
+        }
+        return $supported[$format];
+    }
+    /**
      * Returns an array of properties of a resulting clone image if and when generated
      *
      * @param string $image_path
@@ -2395,49 +2422,103 @@ class C_Gallery_Storage extends C_Component
                 // Something went wrong...
                 return null;
             }
-            // We now need to estimate the 'quality' or level of compression applied to the original JPEG: *IF* the
+            // We now need to estimate the 'quality' or level of compression applied to the lossy original: *IF* the
             // original image has a quality lower than the $quality parameter we will end up generating a new image
             // that is MUCH larger than the original. 'Quality' as an EXIF or IPTC property is quite unreliable
             // and not all software honors or treats it the same way. This calculation is simple: just compare the size
             // that our image could become to what it currently is. '3' is important here as JPEG uses 3 bytes per pixel.
             //
             // First we attempt to use ImageMagick if we can; it has a more robust method of calculation.
-            if (!empty($dimensions['mime']) && $dimensions['mime'] == 'image/jpeg') {
+            $source_mime = empty($dimensions['mime']) ? '' : $dimensions['mime'];
+            $quality_estimated = false;
+            if (in_array($source_mime, array('image/jpeg', 'image/webp'), true)) {
+                $imagick_format = 'JPEG';
                 $possible_quality = null;
-                $try_image_magick = true;
-                if (defined('NGG_DISABLE_IMAGICK') && NGG_DISABLE_IMAGICK || function_exists('is_wpe') && ($dimensions[0] >= 8000 || $dimensions[1] >= 8000)) {
+                // JPEG only, as in Manager: ImageMagick reports 0 for every WebP, so probing one
+                // decodes the original for nothing. WebP takes the assumed ceiling. See #1044.
+                $try_image_magick = 'image/jpeg' === $source_mime;
+                if (defined('NGG_DISABLE_IMAGICK') && NGG_DISABLE_IMAGICK || function_exists('is_wpe') && ($dimensions[0] >= 8000 || $dimensions[1] >= 8000) || !apply_filters('ngg_use_imagick_for_quality', true)) {
+                    $try_image_magick = false;
+                }
+                // Without this probe a host whose ImageMagick has no delegate for the source format
+                // throws and logs once per clone. The Manager copy has carried it since #994.
+                if ($try_image_magick && extension_loaded('imagick') && class_exists('Imagick') && !self::imagick_supports_format($imagick_format)) {
                     $try_image_magick = false;
                 }
                 if ($try_image_magick && extension_loaded('imagick') && class_exists('Imagick')) {
-                    try {
-                        $img = new Imagick($image_path);
-                        if (method_exists($img, 'getImageCompressionQuality')) {
-                            $possible_quality = $img->getImageCompressionQuality();
+                    // One decode per file per request, as in Manager. See #1044.
+                    static $quality_reads = [];
+                    // PHP caches stat results, and writing an image does not clear them, so the key would
+                    // not change after an in-place rewrite without this.
+                    clearstatcache(true, $image_path);
+                    $read_key = $image_path . '|' . (string) @filemtime($image_path) . '|' . (string) @filesize($image_path);
+                    // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+                    if (array_key_exists($read_key, $quality_reads)) {
+                        $possible_quality = $quality_reads[$read_key];
+                        $try_image_magick = null !== $possible_quality;
+                    } else {
+                        try {
+                            $img = new Imagick($image_path);
+                            if (method_exists($img, 'getImageCompressionQuality')) {
+                                $possible_quality = $img->getImageCompressionQuality();
+                            }
+                            // Clean up the Imagick object
+                            if (isset($img)) {
+                                $img->clear();
+                                $img->destroy();
+                            }
+                            $quality_reads[$read_key] = $possible_quality;
+                        } catch (ImagickException $e) {
+                            // ImageMagick doesn't support this image format, fall back to GD calculation
+                            error_log('NextGEN Gallery: ImageMagick ' . $imagick_format . ' support not available, falling back to GD: ' . $e->getMessage());
+                            $try_image_magick = false;
+                            $quality_reads[$read_key] = null;
+                        } catch (Exception $e) {
+                            // Any other ImageMagick error, fall back to GD calculation
+                            error_log('NextGEN Gallery: ImageMagick error, falling back to GD: ' . $e->getMessage());
+                            $try_image_magick = false;
+                            $quality_reads[$read_key] = null;
                         }
-                        // Clean up the Imagick object
-                        if (isset($img)) {
-                            $img->clear();
-                            $img->destroy();
-                        }
-                    } catch (ImagickException $e) {
-                        // ImageMagick doesn't support this image format, fall back to GD calculation
-                        error_log('NextGEN Gallery: ImageMagick JPEG support not available, falling back to GD: ' . $e->getMessage());
-                        $try_image_magick = false;
-                    } catch (Exception $e) {
-                        // Any other ImageMagick error, fall back to GD calculation
-                        error_log('NextGEN Gallery: ImageMagick error, falling back to GD: ' . $e->getMessage());
-                        $try_image_magick = false;
                     }
                 }
                 // ImageMagick wasn't available or quality is zero so we guess it from the dimensions and filesize
                 if (null === $possible_quality || 0 === $possible_quality) {
-                    $filesize = filesize($image_path);
-                    $possible_quality = 101 - $width * $height * 3 / $filesize;
+                    if ('image/webp' === $source_mime) {
+                        // Bytes-per-pixel is a JPEG heuristic and says nothing about WebP. See #1044.
+                        $possible_quality = null;
+                    } else {
+                        $filesize = filesize($image_path);
+                        $possible_quality = 101 - $width * $height * 3 / $filesize;
+                        $possible_quality = (int) $possible_quality;
+                        // An estimate at or below zero isn't a meaningful quality signal; keeping it
+                        // would reach ImageJpeg() negative and raise a PHP 8 ValueError. See #862.
+                        $possible_quality = $possible_quality <= 0 ? null : min(100, $possible_quality);
+                    }
                 }
+                // Same seam as Manager::calculate_image_clone_result(). See #1044.
+                $possible_quality = apply_filters('ngg_source_image_quality', $possible_quality, $image_path, $source_mime);
+                if (null !== $possible_quality) {
+                    $possible_quality = (int) $possible_quality;
+                    $possible_quality = $possible_quality >= 1 && $possible_quality <= 100 ? $possible_quality : null;
+                }
+                $quality_estimated = null !== $possible_quality;
                 if ($possible_quality !== null && $possible_quality < $quality) {
                     $quality = $possible_quality;
                 }
+                // Same WebP ceiling as Manager::calculate_image_clone_result(). See #1044.
             }
+            // Ceiling follows the format being written, as in Manager. See #1044.
+            $writes_webp = null !== $clone_format && isset($format_list[$clone_format]) ? 'webp' === strtolower((string) $format_list[$clone_format]) : 'image/webp' === $source_mime;
+            // A reading only speaks for the codec it came from: a JPEG estimated at 95 says
+            // nothing about the WebP being written from it, so a conversion takes the ceiling
+            // even though the estimate succeeded. Only a WebP read as a WebP overrides it.
+            if ($writes_webp && (!$quality_estimated || 'image/webp' !== $source_mime)) {
+                $ceiling = (int) apply_filters('ngg_webp_assumed_source_quality', 80);
+                $ceiling = $ceiling >= 1 && $ceiling <= 100 ? $ceiling : 80;
+                $quality = min(null === $quality ? 100 : (int) $quality, $ceiling);
+            }
+            // Same key the Manager copy sets, so both return the same shape. See #1044.
+            $result['quality_estimated'] = $quality_estimated;
             $result['clone_path'] = $clone_path;
             $result['clone_directory'] = $clone_dir;
             $result['clone_suffix'] = $clone_suffix;
@@ -3647,38 +3728,19 @@ class C_Gallery_Storage extends C_Component
      */
     public function delete_from_media_library($imageId)
     {
-        // Get the image
-        if (!is_int($imageId)) {
-            $image = $imageId;
-            $imageId = $image->pid;
-        }
-        $postId = $this->object->is_in_media_library($imageId);
-        if ($postId) {
-            wp_delete_post($postId);
-        }
+        // Delegates, as copy_to_media_library() above does: this was a duplicate carrying the same
+        // broken lookup (#1127), so third-party callers of the shim kept the old behaviour.
+        \Imagely\NGG\DataStorage\Manager::get_instance()->delete_from_media_library($imageId);
     }
     /**
      * Determines if the given NGG image id has been uploaded to the media library
      *
-     * @param integer $imageId
+     * @param integer|object $imageId NextGEN image id, or an image object carrying one.
      * @return FALSE|int attachment_id
      */
     public function is_in_media_library($imageId)
     {
-        $retval = false;
-        // Get the image
-        if (is_object($imageId)) {
-            $image = $imageId;
-            $imageId = $image->pid;
-        }
-        // Try to find an attachment for the given image_id
-        if ($imageId) {
-            $query = new WP_Query(['post_type' => 'attachment', 'meta_key' => '_ngg_image_id', 'meta_value_num' => $imageId]);
-            foreach ($query->get_posts() as $post) {
-                $retval = $post->ID;
-            }
-        }
-        return $retval;
+        return \Imagely\NGG\DataStorage\Manager::get_instance()->is_in_media_library($imageId);
     }
     /**
      * Checks if the image extension is allowed.
@@ -3959,9 +4021,13 @@ class C_Gallery_Storage extends C_Component
             $image = $image_mapper->find($image_id);
             $image_mapper->_use_cache = true;
             $settings = C_NextGen_Settings::get_instance();
-            // Backup the image
-            if ($settings->get('imgBackup', false)) {
-                $this->object->backup_image($image, true);
+            // Backup the image, when this import is about to change it or replaces an image (#1042).
+            // Kept in step with \Imagely\NGG\DataStorage\Manager::import_image_file().
+            if ($settings->get('imgBackup', false) && \Imagely\NGG\DataStorage\Manager::get_instance()->import_needs_backup($image, $is_new) && !$this->object->backup_image($image, true)) {
+                // Not fatal here, as before, but no longer silent: the steps below are about to change
+                // the file, and this shim has no rollback to undo the import with.
+                error_log('NextGEN Gallery: could not back up the original of image #' . $image_id . ' before importing it; it keeps no untouched original.');
+                // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
             }
             // Most browsers do not honor EXIF's Orientation header: rotate the image to prevent display issues
             $this->object->correct_exif_rotation($image, true);
@@ -4943,13 +5009,15 @@ class C_NggLegacy_Thumbnail
         $this->currentDimensions['height'] = $height;
     }
     /**
-     * Outputs the image to the screen, or saves to $name if supplied.  Quality of JPEG images can be controlled with the $quality variable
+     * Outputs the image to the screen, or saves to $name if supplied.  Quality of JPEG and WebP images can be controlled with the $quality variable
      *
      * @param int    $quality
      * @param string $name
      */
     public function show($quality = 100, $name = '')
     {
+        // Unclamped, a negative estimate raises a PHP 8 ValueError in ImageJpeg(). See #862.
+        $quality = max(-1, min(100, (int) $quality));
         switch ($this->format) {
             case 'GIF':
                 if ($name != '') {
@@ -4985,18 +5053,21 @@ class C_NggLegacy_Thumbnail
                 }
                 break;
             case 'WEBP':
+                // Without $quality GD writes WebP at its own default of 80, ignoring imgQuality. See #1044.
+                // A non-positive request keeps that default instead of near-blank output. See #302.
+                $webp_quality = $quality > 0 ? $quality : -1;
                 if ($name != '') {
                     // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
-                    $this->error = !@imagewebp($this->newImage, $name);
+                    $this->error = !@imagewebp($this->newImage, $name, $webp_quality);
                 } else {
                     header('Content-type: image/webp');
-                    imagewebp($this->newImage);
+                    imagewebp($this->newImage, null, $webp_quality);
                 }
                 break;
         }
     }
     /**
-     * Saves image as $name (can include file path), with quality of # percent if file is a jpeg
+     * Saves image as $name (can include file path), with quality of # percent if file is a jpeg or webp
      *
      * @param string $name
      * @param int    $quality
@@ -5487,11 +5558,9 @@ class Mixin_GalleryStorage_Base_Dynamic extends Mixin
                 $backup_path = $manager->resolve_backup_abspath($image);
                 // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
                 if (empty($backup_path) || !@file_exists($backup_path)) {
-                    $backup_path = $manager->get_backup_write_abspath($image);
-                    // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
-                    if ($backup_path && @copy($filename, $backup_path)) {
-                        $manager->discard_legacy_backup($image);
-                    } else {
+                    // Through backup_image(), so meta_data['backup'] is stored with the original
+                    // (#1042), as in the modern class.
+                    if (!$this->object->backup_image($image, true)) {
                         // Kept in step with
                         // \Imagely\NGG\DataStorage\Manager::generate_image_size().
                         $manager->log_path_refusal(sprintf('NextGEN Gallery: could not keep an original for image #%s before regenerating its full size; the pre-resize master is not retained.', is_object($image) && isset($image->pid) ? $image->pid : '?'), \Imagely\NGG\DataStorage\Manager::REFUSAL_ORIGINALS_DIR);
@@ -5786,12 +5855,15 @@ class Mixin_GalleryStorage_Base_Management extends Mixin
         $backup_path = $image_path ? $manager->get_backup_write_abspath($image) : null;
         // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
         if ($image_path && $backup_path && @file_exists($image_path)) {
-            $retval = copy($image_path, $backup_path);
+            // Kept in step with \Imagely\NGG\DataStorage\Manager::backup_image(): failure is reported
+            // through the return value, and only a written original gets meta_data['backup'] (#1042).
+            $retval = @copy($image_path, $backup_path);
+            // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
             if ($retval) {
                 $manager->discard_legacy_backup($image);
             }
             // Store the dimensions of the image
-            if (function_exists('getimagesize')) {
+            if ($retval && function_exists('getimagesize')) {
                 $mapper = C_Image_Mapper::get_instance();
                 if (!is_object($image)) {
                     $image = $mapper->find($image);

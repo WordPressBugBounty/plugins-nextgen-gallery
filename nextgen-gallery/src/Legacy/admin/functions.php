@@ -368,9 +368,13 @@ class nggAdmin {
 				// save it to the database.
 				$pic_id = nggdb::add_image( $galleryID, $picture, '', $alttext );
 
+				// Only when the rotation or resize below is about to change the file (#1042).
 				if ( \Imagely\NGG\Settings\Settings::get_instance()->imgBackup && ! empty( $pic_id ) ) {
-					$storage = \Imagely\NGG\DataStorage\Manager::get_instance();
-					$storage->backup_image( $pic_id );
+					$storage   = \Imagely\NGG\DataStorage\Manager::get_instance();
+					$new_image = \Imagely\NGG\DataMappers\Image::get_instance()->find( $pic_id );
+					if ( $new_image && $storage->import_needs_backup( $new_image ) && ! $storage->backup_image( $new_image ) ) {
+						error_log( 'NextGEN Gallery: could not back up the original of image #' . $pic_id . ' before importing it; it keeps no untouched original.' ); // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
+					}
 				}
 
 				if ( ! empty( $pic_id ) ) {

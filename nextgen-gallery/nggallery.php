@@ -2,7 +2,7 @@
 /**
  * Plugin Name: NextGEN Gallery
  * Description: The most popular gallery plugin for WordPress and one of the most popular plugins of all time with over 30 million downloads.
- * Version: 4.6.2
+ * Version: 4.7.0
  * Author: Imagely
  * Plugin URI: https://www.imagely.com/wordpress-gallery-plugin/nextgen-gallery/?utm_source=ngglite&utm_medium=pluginlist&utm_campaign=pluginuri
  * Author URI: https://www.imagely.com/?utm_source=ngglite&utm_medium=pluginlist&utm_campaign=authoruri
@@ -42,6 +42,7 @@ use Imagely\NGG\Admin\Shortcode_Preview;
 use Imagely\NGG\Admin\Onboarding_Wizard;
 use Imagely\NGG\Admin\App;
 use Imagely\NGG\Migrations\AddGalleryDates;
+use Imagely\NGG\Migrations\AddPicturesUniqueKey;
 use Imagely\NGG\Migrations\NormalizeDisplayTypeSettings;
 use Imagely\NGG\Migrations\RelocateImageBackups;
 use Imagely\NGG\Util\Security;
@@ -1072,6 +1073,10 @@ if ( ! class_exists( 'C_NextGEN_Bootstrap' ) ) :
 				// a multisite subsite whose admins never log in would keep every existing original
 				// publicly downloadable indefinitely (#1107).
 				add_action( 'ngg_relocate_image_backups', [ $this, 'cron_relocate_image_backups' ] );
+				// Adds the duplicate-image guard to an existing pictures table (#941). The installer
+				// only schedules it: the build runs here, in a cron request, never inline in
+				// Installer::update() where a visitor's request could end up holding the table lock.
+				add_action( AddPicturesUniqueKey::CRON_HOOK, [ AddPicturesUniqueKey::class, 'run' ] );
 			}
 
 			// Start the plugin!
@@ -1539,7 +1544,7 @@ if ( ! class_exists( 'C_NextGEN_Bootstrap' ) ) :
 			define( 'NGG_PRODUCT_DIR', implode( DIRECTORY_SEPARATOR, [ rtrim( NGG_PLUGIN_DIR, '/\\' ), 'products' ] ) );
 			define( 'NGG_MODULE_DIR', implode( DIRECTORY_SEPARATOR, [ rtrim( NGG_PRODUCT_DIR, '/\\' ), 'photocrati_nextgen', 'modules' ] ) );
 			define( 'NGG_PLUGIN_STARTED_AT', microtime() );
-			define( 'NGG_PLUGIN_VERSION', '4.6.2' );
+			define( 'NGG_PLUGIN_VERSION', '4.7.0' );
 
 			$random_version = function_exists( 'wp_rand' ) ? wp_rand( 0, mt_getrandmax() ) : mt_rand( 0, mt_getrandmax() ); // phpcs:ignore WordPress.WP.AlternativeFunctions.rand_mt_rand
 			define( 'NGG_SCRIPT_VERSION', defined( 'SCRIPT_DEBUG' ) && SCRIPT_DEBUG ? (string) $random_version : NGG_PLUGIN_VERSION );

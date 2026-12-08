@@ -815,6 +815,13 @@ class C_CustomTable_DataMapper_Driver extends C_DataMapper_Driver_Base
         if (preg_match('/rand\(\s*\)/', $order_by)) {
             $order = 'rand()';
         } else {
+            // Natural pseudo-columns are resolved in PHP by the modern mapper. This driver only
+            // speaks SQL, and _clean_column() keeps underscores, so without this the value
+            // reaches MySQL as an unknown column instead of degrading to the real one.
+            $natural_column = \Imagely\NGG\Util\NaturalSort::column($order_by);
+            if ($natural_column) {
+                $order_by = $natural_column;
+            }
             $order_by = $this->object->_clean_column($order_by);
             // If the order by clause is a column, then it should be backticked.
             if ($this->object->has_column($order_by)) {

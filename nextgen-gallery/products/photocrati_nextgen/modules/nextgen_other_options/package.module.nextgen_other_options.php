@@ -124,7 +124,10 @@ class A_Image_Options_Form extends Mixin
      */
     public function _get_image_sorting_options()
     {
-        return [__('Custom', 'nggallery') => 'sortorder', __('Image ID', 'nggallery') => 'pid', __('Filename', 'nggallery') => 'filename', __('Alt/Title Text', 'nggallery') => 'alttext', __('Date/Time', 'nggallery') => 'imagedate'];
+        // This list is both the dropdown and the save validator (see the galSort case in
+        // save_action), so a value missing here is coerced to 'sortorder' on the next save of
+        // this form — silently reordering every gallery.
+        return [__('Custom', 'nggallery') => 'sortorder', __('Image ID', 'nggallery') => 'pid', __('Filename', 'nggallery') => 'filename', __('Filename (natural)', 'nggallery') => 'filename_natural', __('Alt/Title Text', 'nggallery') => 'alttext', __('Alt/Title Text (natural)', 'nggallery') => 'alttext_natural', __('Date/Time', 'nggallery') => 'imagedate'];
     }
     /**
      * Returns the options available for sorting directions

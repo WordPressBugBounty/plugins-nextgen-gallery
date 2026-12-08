@@ -60,11 +60,8 @@ class nggdb {
 
 	/**
 	 * PHP5 style destructor and will run when database object is destroyed.
-	 *
-	 * @return bool Always true
 	 */
 	public function __destruct() {
-		return true;
 	}
 
 	/**

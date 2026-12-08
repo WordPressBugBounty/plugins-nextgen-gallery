@@ -494,6 +494,12 @@ HTML;
 		// Reported as-is ("rows:<n>") when set; see the note on the field below.
 		$guard_deferred = (string) get_option( 'ngg_pictures_guard_deferred', '' );
 
+		// The migration's status only, never its recorded database error: this route is readable
+		// with the delegable 'NextGEN Change options' capability, and those errors can name the
+		// table prefix and the database account -- the reason upgrade_error_recorded below is a
+		// bare Yes/No too.
+		$guard_migration = \Imagely\NGG\Migrations\AddPicturesUniqueKey::get_status();
+
 		$system_info = [
 			// Existing fields
 			'php_version'              => phpversion(),
@@ -555,13 +561,14 @@ HTML;
 			'locale'                   => get_locale(),
 			'permalink_structure'      => get_option( 'permalink_structure', 'Default' ),
 
-			// Database schema state. The duplicate-image guard is deliberately not migrated onto
-			// existing pictures tables (#941), so on those sites it is simply absent -- and the
-			// only other record of that is the weekly check-in, which UsageTracking::hooks()
-			// skips unless the onboarding wizard ran and the licence is lite. Old installs are
-			// exactly the affected population and exactly the one that cannot report, so the
-			// deferral is surfaced here too, where a site owner or support can read it.
+			// Database schema state. An existing pictures table without the duplicate-image guard
+			// is recorded as deferred and handed to the #941 migration, and the only other record
+			// of either is the weekly check-in, which UsageTracking::hooks() skips unless the
+			// onboarding wizard ran and the licence is lite. Old installs are exactly the affected
+			// population and exactly the one that cannot report, so both are surfaced here too,
+			// where a site owner or support can read them.
 			'pictures_guard_deferred'  => '' !== $guard_deferred ? $guard_deferred : 'No',
+			'pictures_guard_migration' => '' !== $guard_migration ? $guard_migration : 'Not needed',
 			'schema_error_recorded'    => '' !== (string) get_option( 'ngg_schema_error', '' ) ? 'Yes' : 'No',
 			'upgrade_error_recorded'   => '' !== (string) get_option( 'ngg_upgrade_error', '' ) ? 'Yes' : 'No',
 

@@ -80,7 +80,10 @@ function nggallery_picturelist( $controller ) {
 		$galSort    = $settings->get( 'galSort', false );
 		$galSortDir = $settings->get( 'galSortDir', false );
 		if ( $galSort && $galSortDir ) {
-			$image_mapper->order_by( $galSort, $galSortDir );
+			$natural_column = \Imagely\NGG\Util\NaturalSort::column( $galSort );
+			if ( ! $natural_column || ! \Imagely\NGG\Util\NaturalSort::apply( $image_mapper, $natural_column, $galSortDir ) ) {
+				$image_mapper->order_by( $galSort, $galSortDir );
+			}
 		}
 		$picturelist = $image_mapper->limit( $max, $start )->run_query();
 	}
